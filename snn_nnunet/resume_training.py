@@ -190,7 +190,6 @@ def _resume(run_dir: Path, epochs: int, fold: int, check_only: bool,
         validate([
             '--dataset-id', str(int(saved_plans['dataset_name'][7:10])),
             '--fold', str(fold), '--results-root', str(run_dir),
-            '--output-dir', str(model_dir / f'fold_{fold}' / 'validation_128patch_postprocessed'),
             '--checkpoint-name', 'checkpoint_final.pth',
             '--trainer', 'nnUNetTrainerSNNFPTT', '--plans', 'SNNPlans',
             '--configuration', '3d_fullres',

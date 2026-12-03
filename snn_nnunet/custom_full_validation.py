@@ -32,7 +32,8 @@ def build_parser():
     parser.add_argument("--dataset-id", required=True, type=int)
     parser.add_argument("--fold", required=True, type=int)
     parser.add_argument("--results-root", required=True, type=Path)
-    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--output-dir", type=Path,
+                        help="Override the default output directory for this subset and checkpoint")
     parser.add_argument("--configuration", default="3d_fullres")
     parser.add_argument("--trainer", default="nnUNetTrainer")
     parser.add_argument("--plans", default="nnUNetPlans")
@@ -40,6 +41,9 @@ def build_parser():
     parser.add_argument("--patch-size", nargs=3, type=int, default=None)
     parser.add_argument("--subset", choices=('val', 'test'), default='val',
                         help='Internal validation, or explicit held-out patient test after training')
+    parser.add_argument("--allow-completed-epoch-checkpoint", action="store_true",
+                        help="If the final checkpoint is missing, verify training completion "
+                             "using the numbered checkpoint for the target epoch")
     parser.add_argument("--tile-step-size", type=float, default=0.5)
     parser.add_argument("--prob-threshold", type=float, default=0.5)
     parser.add_argument(
@@ -436,6 +440,28 @@ def run_fold_validation(
     return summary
 
 
+def require_completed_training(fold_dir, plans, allow_epoch_checkpoint):
+    import torch
+
+    target = plans['snn_config'].get('num_epochs', 300) if 'snn_config' in plans else 1000
+    if type(target) is not int or target < 1:
+        raise ValueError(f'Invalid training target in saved plans: {target}')
+    completion_checkpoint = fold_dir / 'checkpoint_final.pth'
+    if not completion_checkpoint.is_file() and allow_epoch_checkpoint:
+        completion_checkpoint = fold_dir / f'checkpoint_epoch_{target:04d}.pth'
+    if not completion_checkpoint.is_file():
+        raise ValueError('Complete training before evaluating the held-out patient test')
+
+    # An epoch extension retains the earlier final checkpoint. Its existence
+    # alone does not establish completion of the currently saved horizon.
+    completion_state = torch.load(completion_checkpoint, map_location='cpu', weights_only=False)
+    completed = completion_state.get('current_epoch') if isinstance(completion_state, dict) else None
+    del completion_state
+    if type(completed) is not int or completed < target:
+        raise ValueError(f'Test requires training to be complete: {completion_checkpoint.name} '
+                         f'completed {completed} epochs; current target is {target}')
+
+
 def main(argv=None):
     import os
     import torch
@@ -465,8 +491,9 @@ def main(argv=None):
         )
     model_dir = model_dirs[0]
     checkpoint = model_dir / f"fold_{args.fold}" / args.checkpoint_name
-    if args.subset == 'test' and not (checkpoint.parent / 'checkpoint_final.pth').is_file():
-        raise ValueError('Complete training before evaluating the held-out patient test')
+    if args.output_dir is None:
+        prefix = "test" if args.subset == "test" else "validation"
+        args.output_dir = checkpoint.parent / f"{prefix}_128patch_postprocessed_{checkpoint.stem}"
     for required_file in (model_dir / "plans.json", model_dir / "dataset.json", checkpoint):
         if not required_file.is_file():
             raise FileNotFoundError(f"Required saved model file not found: {required_file}")
@@ -477,17 +504,7 @@ def main(argv=None):
     if plans["dataset_name"] != model_dir.parent.name or plans["plans_name"] != args.plans:
         raise ValueError(f"Saved plans do not match the selected model directory: {model_dir}")
     if args.subset == 'test':
-        # An epoch extension retains the earlier final checkpoint. Its existence
-        # alone does not establish completion of the currently saved horizon.
-        final_state = torch.load(checkpoint.parent / 'checkpoint_final.pth',
-                                 map_location='cpu', weights_only=False)
-        completed = final_state.get('current_epoch') if isinstance(final_state, dict) else None
-        del final_state
-        target = plans['snn_config'].get('num_epochs', 300) if 'snn_config' in plans else 1000
-        if (type(completed) is not int or type(target) is not int or target < 1
-                or completed < target):
-            raise ValueError(f'Test requires training to be complete: final checkpoint '
-                             f'completed {completed} epochs; current target is {target}')
+        require_completed_training(checkpoint.parent, plans, args.allow_completed_epoch_checkpoint)
     plans["continue_training"] = True
     if args.patch_size is None:
         args.patch_size = plans.get('snn_config', {}).get('validation_patch_size', (128, 128, 128))

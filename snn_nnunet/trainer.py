@@ -78,7 +78,7 @@ class nnUNetTrainerSNNFPTT(nnUNetTrainer):
         exempt = {
             id(cell.temporal_raw)
             for _, cell in named_selective_neurons(self.network)
-            if not cell.config['temporal_weight_decay']
+            if cell.temporal_raw.requires_grad and not cell.config['temporal_weight_decay']
         }
         if not exempt:
             # Preserve the single-group optimizer layout of legacy checkpoints.
@@ -310,13 +310,15 @@ class nnUNetTrainerSNNFPTT(nnUNetTrainer):
         adapter = self._get_adapter()
         cells = list(named_selective_neurons(adapter))
         temporal_ids = {id(p) for name, p in adapter.named_parameters() if name.endswith('.temporal_raw')}
-        if temporal_ids != {id(cell.temporal_raw) for _, cell in cells}:
+        if temporal_ids != {id(cell.temporal_raw) for _, cell in cells if cell.temporal_raw.requires_grad}:
             raise ValueError('Unrecognized temporal parameters; cannot verify their regularization policy')
         fptt_exempt = getattr(adapter, '_fptt_exempt_parameter_names', frozenset())
         for name, cell in cells:
             if getattr(cell, 'is_linear_attention', False) and cell.gamma is not None:
                 if not cell.gamma.requires_grad or id(cell.gamma) not in groups:
                     raise ValueError(f'{name}.gamma must be trainable and included in the optimizer')
+            if not cell.temporal_raw.requires_grad:
+                continue
             decay = groups[id(cell.temporal_raw)]['weight_decay']
             expected = self.weight_decay if cell.config['temporal_weight_decay'] else 0.
             if decay != expected:
@@ -669,7 +671,7 @@ class nnUNetTrainerSNNFPTT(nnUNetTrainer):
                     for q, quantity in enumerate(('raw', 'lambda', 'tau'))
                     for s, stat in enumerate(('mean', 'min', 'max'))
                 }
-                delta = stats[3][i] - cell.config['lambda_init'][i]
+                delta = stats[3][i] - cell.initial_coefficients[i]
                 values[f'{prefix}/lambda/delta_init_mean'] = delta
                 for key, value in values.items():
                     history = store.setdefault(key, [])

@@ -6,14 +6,17 @@ nnU-Net's DDP pipeline without calling its multiprocessing launcher again.
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
 import os
+from pathlib import Path
+import traceback
 
-import torch
-import torch.distributed as dist
 
+def _run_training(argv=None):
+    import torch
+    import torch.distributed as dist
 
-def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataset-id', required=True)
     parser.add_argument('--fold', type=int, required=True)
@@ -45,6 +48,29 @@ def main(argv=None):
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+
+
+def main(argv=None):
+    # Redirect before importing the trainer: nnU-Net prints epoch summaries on
+    # every rank even though only rank zero writes its persistent training log.
+    rank = int(os.environ.get('RANK', os.environ.get('LOCAL_RANK', '0')))
+    if rank == 0 or int(os.environ.get('WORLD_SIZE', '1')) == 1:
+        return _run_training(argv)
+
+    folder = Path(os.environ.get('nnUNet_results', 'logs24')) / 'worker_logs'
+    folder.mkdir(parents=True, exist_ok=True)
+    job = os.environ.get('SLURM_JOB_ID', str(os.getpid()))
+    prefix = folder / f'job_{job}_rank{rank}'
+    with (Path(str(prefix) + '.out').open('a', buffering=1) as stdout,
+          Path(str(prefix) + '.err').open('a', buffering=1) as stderr,
+          redirect_stdout(stdout), redirect_stderr(stderr)):
+        try:
+            return _run_training(argv)
+        except Exception:
+            # Print here, before streams are restored, and keep a failing exit
+            # code so Accelerate still detects and terminates a failed worker.
+            traceback.print_exc()
+            raise SystemExit(1)
 
 
 if __name__ == '__main__':

@@ -26,14 +26,37 @@ def _integer(config: dict[str, Any], name: str, minimum: int, maximum: int) -> i
     return value
 
 
+def _resolve_dataset_paths(config: dict[str, Any]) -> dict[str, Any]:
+    if "dataset_paths" not in config:
+        return config
+
+    dataset_id = _integer(config, "dataset_id", 0, 999)
+    profiles = config.pop("dataset_paths")
+    if not isinstance(profiles, dict) or not profiles or any(type(key) is not int for key in profiles):
+        raise ValueError("dataset_paths must be a nonempty mapping keyed by integer dataset IDs")
+    if dataset_id not in profiles:
+        raise ValueError(f"Unknown dataset_id {dataset_id} in dataset_paths; available IDs: {sorted(profiles)}")
+
+    fields = {"data_partition", "run_dir"}
+    selected = profiles[dataset_id]
+    if not isinstance(selected, dict) or selected.keys() != fields or any(
+            not isinstance(value, str) or not value.strip() for value in selected.values()):
+        raise ValueError(f"dataset_paths.{dataset_id} must define nonempty data_partition and run_dir paths")
+    if fields & config.keys():
+        raise ValueError("Define data_partition and run_dir under dataset_paths when using dataset selection")
+
+    config.update(selected)
+    return config
+
+
 def _read_experiment(path: Path) -> dict[str, Any]:
-    """Read legacy YAML or resolve one mode into an independent experiment."""
+    """Read YAML and resolve any mode or dataset-specific paths."""
     with path.open(encoding="utf-8") as stream:
         config = yaml.safe_load(stream)
     if not isinstance(config, dict):
         raise ValueError("The experiment file must contain a YAML mapping")
     if 'mode' not in config and 'modes' not in config:
-        return config
+        return _resolve_dataset_paths(config)
     if 'mode' not in config or 'modes' not in config:
         raise ValueError('Selectable configs require both mode and modes')
     mode, modes = config['mode'], config['modes']
@@ -58,7 +81,7 @@ def _read_experiment(path: Path) -> dict[str, Any]:
         return result
 
     common = {key: value for key, value in config.items() if key not in ('mode', 'modes')}
-    return merge(common, selected)
+    return _resolve_dataset_paths(merge(common, selected))
 
 
 def _config(path: Path) -> dict[str, Any]:

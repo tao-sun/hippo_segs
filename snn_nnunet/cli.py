@@ -10,8 +10,10 @@ import argparse
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from datetime import datetime
 from typing import Sequence
@@ -558,6 +560,9 @@ def _run_training(args: argparse.Namespace, fold: int, *, validation: bool) -> N
         if policy.overfit_num_volumes:
             print("Overfit diagnostic: complete-volume train/validation/test Dice saved in overfit_validation; no postprocessing.", flush=True)
             return
+        if (Path(args.run_dir) / "data_partition.json").is_file():
+            _run_final_best_postprocessing(args, fold)
+            return
         _run_custom_full_validation(args, fold)
 
     model_folder = _results_folder(args.dataset_id)
@@ -571,36 +576,85 @@ def _run_training(args: argparse.Namespace, fold: int, *, validation: bool) -> N
         )
 
 
-def _run_custom_full_validation(args: argparse.Namespace, fold: int) -> None:
-    """Run the custom FP32 128-cubed validation after a fold finishes training."""
+def _custom_patch_args(args: argparse.Namespace) -> list[str]:
+    from snn_nnunet.network_adapter import SNNConfig
 
+    policy = SNNConfig.from_plans(json.loads(_plans_path(args.dataset_id).read_text()))
+    if policy.model_name != "paper_unet":
+        return []
+    patch = getattr(args, "validation_patch_size", None) or policy.validation_patch_size
+    return ["--patch-size", *map(str, patch)]
+
+
+def _run_custom_full_validation(
+    args: argparse.Namespace,
+    fold: int,
+    *,
+    subset: str = "val",
+    checkpoint: str | None = None,
+    output: Path | None = None,
+) -> None:
     from snn_nnunet.custom_full_validation import main as run_custom_validation
 
-    output_dir = (
-        _results_folder(args.dataset_id)
-        / f"fold_{fold}"
-        / "validation_128patch_postprocessed"
-    )
-    patch_args = []
-    from snn_nnunet.network_adapter import SNNConfig
-    saved = json.loads(_plans_path(args.dataset_id).read_text())
-    policy = SNNConfig.from_plans(saved)
-    if policy.model_name == "paper_unet":
-        patch = getattr(args, "validation_patch_size", None)
-        if patch is None:
-            patch = policy.validation_patch_size
-        patch_args = ["--patch-size", *map(str, patch)]
+    if checkpoint is None:
+        checkpoint = "checkpoint_best.pth" if getattr(args, "best", False) else "checkpoint_final.pth"
     run_custom_validation([
         "--dataset-id", str(args.dataset_id),
         "--fold", str(fold),
         "--results-root", str(args.run_dir),
-        "--output-dir", str(output_dir),
         "--configuration", CONFIGURATION,
         "--trainer", TRAINER,
         "--plans", PLANS,
-        "--checkpoint-name", "checkpoint_best.pth" if getattr(args, 'best', False) else "checkpoint_final.pth",
-        *patch_args,
+        "--checkpoint-name", checkpoint,
+        "--subset", subset,
+        *(["--output-dir", str(output)] if output is not None else []),
+        *_custom_patch_args(args),
     ])
+
+
+def _run_final_best_postprocessing(args: argparse.Namespace, fold: int) -> None:
+    from snn_nnunet.find_saved_predictions import find_predictions
+    from snn_nnunet.sweep_best_postprocessing import main as sweep
+
+    model_dir = _results_folder(args.dataset_id)
+    fold_dir = model_dir / f"fold_{fold}"
+    plans = json.loads((model_dir / "plans.json").read_text())
+    references = (Path(os.environ["nnUNet_preprocessed"]) / model_dir.parent.name
+                  / plans["configurations"][CONFIGURATION]["data_identifier"])
+    parent = fold_dir / "best_postprocessing"
+    parent.mkdir(exist_ok=True)
+    output = Path(tempfile.mkdtemp(prefix="final_", dir=parent))
+    saved_best = output / "checkpoint_best.pth"
+    shutil.copyfile(fold_dir / "checkpoint_best.pth", saved_best)
+    # The evaluator resolves the training completion checkpoint alongside this file.
+    checkpoint = fold_dir / f"checkpoint_postprocessing_{output.name}.pth"
+    os.link(saved_best, checkpoint)
+    print(f"Final checkpoint_best postprocessing: {output}", flush=True)
+    try:
+        test_predictions = find_predictions(Path(args.run_dir), fold_dir, saved_best, "test")
+        if test_predictions is None and os.environ.get("SNN_REQUIRE_SAVED_TEST") == "1":
+            raise FileNotFoundError(
+                f"No complete test predictions matching the final best checkpoint in {fold_dir}. "
+                "Check the periodic best-patch test outputs."
+            )
+        for subset in ("val", "test"):
+            predictions = (find_predictions(Path(args.run_dir), fold_dir, saved_best, "val")
+                           if subset == "val" else test_predictions)
+            destination = output / subset
+            if predictions is None:
+                _run_custom_full_validation(args, fold, subset=subset,
+                                            checkpoint=checkpoint.name, output=destination)
+            else:
+                destination.symlink_to(predictions.resolve(), target_is_directory=True)
+                print(f"Reusing {subset} predictions: {predictions}", flush=True)
+            sweep([
+                subset, "--inference", str(destination),
+                "--references", str(references),
+                "--dataset-json", str(model_dir / "dataset.json"),
+                "--output", str(output),
+            ])
+    finally:
+        checkpoint.unlink()
 
 
 def _select_best(dataset_id: int) -> dict:

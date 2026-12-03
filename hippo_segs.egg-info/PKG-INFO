@@ -654,3 +654,7 @@ block overrides take priority over the legacy global attention selector.
 and inference. Choose a fresh run directory after changing neuron types or
 fusion architecture. Existing flat configs and earlier selectable configs
 remain readable.
+
+## Arch2 nella pipeline nnU-Net
+
+La variante `snn.variant: arch2` si configura tramite `snn.arch2`. Esempio completo: [arch2_config.yaml](arch2_config.yaml); architettura e avvio: [ARCH2.md](ARCH2.md).

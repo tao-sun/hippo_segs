@@ -1,15 +1,20 @@
-# Config unico: nessun selettore mode.
+# Config condiviso per BraTS24 e BraTS23.
 # bidirectional abilita la scansione inversa solo negli encoder selective_multitimescale_lif.
 # bidirectional_fusion: OR / conv_PLIF / Shared_SOMA (ignorato se bidirectional: false).
-# In neurons.overrides scegli per blocco: plif / selective_multitimescale_lif / MultiMemoryLinearAttentionLIF.
+# In neurons.overrides scegli per blocco: plif / selective_multitimescale_lif / cascaded_multitimescale_lif / MultiMemoryLinearAttentionLIF.
 # PLIF e MultiMemoryLinearAttentionLIF restano unidirezionali; i parametri condivisi sono in neurons.multi_memory.
 family: snn
-dataset_id: 1
+dataset_id: 1  # 1 = BraTS24, 2 = BraTS23
 fold: 0
-gpus: 1
-run_dir: /gpfs/scratch1/shared/apiaghiardelli/PLIF_01_pw_ds_tm/outer_fold_0
+gpus: 2
 # Patient-wise outer test; 10% of the other four folds is internal validation.
-data_partition: /gpfs/home6/apiaghiardelli/hippo_segs/data_partitions/brats24_patient_seed42
+dataset_paths:
+  1:
+    data_partition: data_partitions/brats24_patient_seed42
+    run_dir: results/CMMLIF_decaw_noskip_3stage_nospat_01_ds_pw/outer_fold_0
+  2:
+    data_partition: data_partitions/brats23_patient_seed42
+    run_dir: results/brats23_CMMLIF_3stage_channelwise_somatic_01_ds_pw/outer_fold_0
 snn:
   # Diagnostic only: same N labeled training subjects for train/validation/test.
   overfit_num_volumes: 0
@@ -25,7 +30,7 @@ snn:
   variant: paper_unet
   bidirectional: false
   bidirectional_fusion: Shared_SOMA
-  epochs: 300
+  epochs: 400
   # Minibatch per epoca e per GPU; riduci entrambi per prove rapide.
   train_batches_per_epoch: 250  # Baseline originale: 250 minibatch per epoca e per GPU.
   val_batches_per_epoch: 50  # Baseline originale: 50 minibatch per epoca e per GPU.
@@ -46,9 +51,9 @@ snn:
   fptt_lambda: 2.0
   paper_unet:
     # Skip from encoder conv_block1 before pooling into the final decoder convolution.
-    full_resolution_skip: true
+    full_resolution_skip: false
     # true: encode all slices, temporal Mamba, then decode; false: current baseline.
-    temporal_mamba: true
+    temporal_mamba: false
     # Autoregressive feedback requires temporal_mamba: false and bidirectional: false.
     previous_probability_feedback: false
     previous_probability_feedback_detach: true
@@ -59,7 +64,7 @@ snn:
       weights: [1.0, 0.5, 0.25]
       resolution: native
     # false sostituisce i neuroni della sezione con GELU; GroupNorm/dropout restano attivi.
-    encoder_spiking: true
+    encoder_spiking:  true
     decoder_spiking: true
     encoder_channels:
     - 32
@@ -102,15 +107,24 @@ snn:
         attention_gamma_mode: learnable_per_channel  # fixed / learnable_per_channel
         attention_gamma_init: 0.05
         attention_gamma: 0.05  # Used only in fixed mode; 1.0 restores original scaling.
-        compartments: 3
+        # Variante per blocco: cascaded_multitimescale_lif
+        cascade_stages: 3
+        # Proiezione finale della somma pesata prima della soma: dense / channelwise / identity.
+        readout_projection: channelwise
+        readout_gamma_init: 1.0
+        gamma_exponent: 0.15
+        trainable_alpha: true
+        alpha_per_channel: true  # Con trainable_alpha: true, abilita un decadimento per stadio e canale.
+        # SMMLIF: con lambda_init: auto basta cambiare compartments.
+        compartments: 1
         temporal_weight_decay: false
         temporal_fptt_regularization: true
-        lambda_init:
-        - 0.5
-        - 0.8
-        - 0.95
+        # auto: griglia logaritmica in tau tra lambda 0.5 e 0.95.
+        # Con una memoria usa il centro logaritmico in tau (lambda circa 0.82815).
+        # Per riprodurre la baseline a tre memorie usa [0.5, 0.8, 0.95].
+        lambda_init: auto
         spatial_mixing:
-          enabled: true
+          enabled: false
           kernel_size: 3
           padding: zeros
           eta_init: 0.1
@@ -118,28 +132,28 @@ snn:
           kernel_center_init: 0.95
           kernel_surround_init: 0.001
           max_kernel_l1_norm: 1.0
-        memory_projection:
-          kernel_size: 1
-          bias: false
-          init: xavier_uniform
         memory_dtype: float32
         direction: forward
         diagnostics:
           every_n_windows: 100
           near_lambda_gap: 0.001
           growth_ratio_threshold: 100.0
-      # Solo selective_multitimescale_lif; non usato dai neuroni con attention.
+      # Readout condiviso dalle varianti parallela e a cascata.
       selective_readout:
         enabled: true
         gate: sigmoid
+        gate_projection: channelwise  # Proiezione dei logit dei gate: dense / channelwise.
         gate_kernel_size: 1
         gate_init: zeros
         static_gate_init: 0.5
         fusion: weighted_sum
-      # overrides:
-      #   conv_block1: selective_multitimescale_lif
-      #   conv_block2: selective_multitimescale_lif
-      #   conv_block3: selective_multitimescale_lif
+      overrides:
+        conv_block1: cascaded_multitimescale_lif
+        conv_block2: cascaded_multitimescale_lif
+        conv_block3: cascaded_multitimescale_lif
+        concat1_conv: cascaded_multitimescale_lif
+        concat2_conv: cascaded_multitimescale_lif
+        deconv3_conv: cascaded_multitimescale_lif
     head:
       kernel_size: 3
       padding: 1

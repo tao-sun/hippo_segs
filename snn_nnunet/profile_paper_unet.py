@@ -13,6 +13,7 @@ import math
 from pathlib import Path
 import time
 
+import numpy as np
 import torch
 from torch import nn
 
@@ -66,8 +67,13 @@ def selective_cost(cell, sites):
                           for kernel in cell.spatial_kernels))
     gates = sites*sum(gate.in_channels*gate.out_channels//gate.groups
                      *_product(gate.kernel_size) for gate in cell.readout_gates)
-    projection = sites*cell.memory_projection.in_channels*cell.memory_projection.out_channels
+    projection = sites*channels**2 if cell.readout_projection == 'dense' else 0
+    projection_mults = sites*channels if cell.readout_projection == 'channelwise' else 0
     compartments = len(cell.state_names)
+    gate_bias_channels = sum(gate.out_channels for gate in cell.readout_gates if gate.bias is not None)
+    if cell.channelwise_gate_parameters is not None:
+        # The bias is the starting accumulator in the first channel-wise MAC.
+        gates = 2 * sites * channels * compartments
     if getattr(cell, 'is_linear_attention', False):
         from snn_nnunet.profile_linear_attention import linear_attention_cost
         attention = linear_attention_cost(channels, sites)
@@ -85,11 +91,11 @@ def selective_cost(cell, sites):
         'spatial_depthwise_macs': depthwise,
         'readout_gate_macs': gates,
         'memory_projection_macs': projection,
+        'memory_projection_elementwise_multiplications': projection_mults,
         'continuous_linear_macs': depthwise+gates+projection,
-        'elementwise_multiplications': sites*channels*compartments*(5 if cell.spatial_enabled else 3),
+        'elementwise_multiplications': projection_mults + sites*channels*compartments*(5 if cell.spatial_enabled else 3),
         'elementwise_additions': sites*channels*(compartments*(3 if cell.spatial_enabled else 2)+1),
-        'gate_bias_additions': sites*sum(gate.out_channels for gate in cell.readout_gates
-                                         if gate.bias is not None),
+        'gate_bias_additions': sites * gate_bias_channels,
         'gate_sigmoid_elements': sites*channels*compartments if cell.selective_enabled else 0,
         'ssn_spatial_update_sites': sites,
     }
@@ -113,19 +119,28 @@ def parameter_formula(model):
         total += 2*outgoing if opts['normalization']['affine'] else 0
         neuron = getattr(model, name).spike_neurons
         if isinstance(neuron, SelectiveMultiTimescaleLIF):
-            # Temporal 3C; spatial eta 3C + DW weights 27C; gate 6C²+3C
-            # or static 3C; projection C²; somatic scalar PLIF.
-            total += 3*outgoing+outgoing**2+1
+            compartments = len(neuron.state_names)
+            total += 1  # Somatic PLIF.
+            if neuron.readout_projection == 'dense':
+                total += outgoing**2
+            elif neuron.readout_projection == 'channelwise':
+                total += outgoing
+            if neuron.temporal_raw.requires_grad:
+                total += neuron.temporal_raw.numel()
             if getattr(neuron, 'is_shared_soma', False):
-                total += 6*outgoing**2+3*outgoing
+                total += compartments * (2*outgoing**2 + outgoing)
             if neuron.spatial_enabled:
-                total += 30*outgoing
+                total += compartments * 10 * outgoing  # Mixing coefficient and 3x3 depthwise kernel.
             if getattr(neuron, 'is_linear_attention', False):
                 total += 256*outgoing+96
                 if neuron.gamma is not None:
                     total += outgoing  # Independent LayerScale coefficient per feature channel.
+            elif neuron.channelwise_gate_parameters is not None:
+                total += compartments * 3 * outgoing
+            elif neuron.selective_enabled:
+                total += compartments * (2*outgoing**2 + outgoing)
             else:
-                total += (6*outgoing**2+3*outgoing if neuron.selective_enabled else 3*outgoing)
+                total += compartments * outgoing
         elif isinstance(neuron, PLIFNode):
             total += 1
     total += d3*out_channels*opts['head']['kernel_size']**2
@@ -367,10 +382,13 @@ def activity_record(layer, x):
     Binaryness is inspected rather than inferred from the layer name. Nonzero
     training dropout values require scaled arithmetic and are never labeled AC.
     """
+    return _input_activity(x, convolution_macs(layer, tuple(x.shape)))
+
+
+def _input_activity(x, dense, *, continuous=False):
     x = x.detach()
-    binary = bool(((x == 0) | (x == 1)).all())
+    binary = not continuous and bool(((x == 0) | (x == 1)).all())
     active = int(torch.count_nonzero(x))
-    dense = convolution_macs(layer, tuple(x.shape))
     estimate = dense*active/x.numel()
     return {'dense_macs': dense, 'nonzero_inputs': active, 'input_elements': x.numel(),
             'binary_input': binary, 'nonzero_fraction': active/x.numel(),
@@ -390,30 +408,72 @@ def _fresh_probe(model, device, training):
     return probe
 
 
-def measure_activity(model, inputs, *, training=False):
+def measure_activity(model, inputs, *, training=False, fresh=True):
     """Probe a weight-identical fresh model; remove every hook even on failure.
 
-    Calling this has no effect on the source model's states, modes, weights,
-    hooks or autograd graph. Input is user supplied [B,Z,4,H,W]. Continuous
-    SSN internals remain analytic, because their F.conv2d bypasses module hooks.
+    The default profiles a copy. Pass fresh=False only with a freshly loaded
+    model already in the requested mode and on the input device.
+    Input layout is [B,Z,C,H,W].
     """
     devices = [inputs.device.index] if inputs.is_cuda else []
-    convolutions, neuron_calls, neuron_activity, hooks = {}, {}, {}, []
+    convolutions, projections, scans, other_elements = {}, {}, {}, {}
+    neuron_calls, neuron_activity, hooks = {}, {}, []
     with torch.random.fork_rng(devices=devices):
-        probe = _fresh_probe(model, inputs.device, training)
-        def conv_hook(name):
+        probe = _fresh_probe(model, inputs.device, training) if fresh else model
+
+        def accumulate(records, name, record):
+            previous = records.get(name)
+            if previous:
+                for key in ('dense_macs', 'nonzero_inputs', 'input_elements',
+                            'nonzero_weighted_operation_estimate'):
+                    record[key] += previous[key]
+                record['binary_input'] &= previous['binary_input']
+                record['nonzero_fraction'] = record['nonzero_inputs']/record['input_elements']
+                record['activity_based_ac_estimate'] = (record['nonzero_weighted_operation_estimate']
+                                                       if record['binary_input'] else None)
+            records[name] = record
+
+        def weighted_hook(name):
             def hook(module, args, output):
-                record = activity_record(module, args[0])
-                previous = convolutions.get(name)
-                if previous:
-                    for key in ('dense_macs', 'nonzero_inputs', 'input_elements',
-                                'nonzero_weighted_operation_estimate'):
-                        record[key] += previous[key]
-                    record['binary_input'] &= previous['binary_input']
-                    record['nonzero_fraction'] = record['nonzero_inputs']/record['input_elements']
-                    record['activity_based_ac_estimate'] = (record['nonzero_weighted_operation_estimate']
-                                                           if record['binary_input'] else None)
-                convolutions[name] = record
+                x = args[0]
+                if isinstance(module, nn.Linear):
+                    record = _input_activity(x, output.numel()*module.in_features,
+                                             continuous=name.endswith(('.linear_m', '.out_proj')))
+                    accumulate(projections, name, record)
+                else:
+                    continuous = name in ('conv_block1.conv', 'encoder.0.patch_embed.proj')
+                    record = _input_activity(x, convolution_macs(module, tuple(x.shape)),
+                                             continuous=continuous)
+                    accumulate(convolutions, name, record)
+            return hook
+
+        def scan_hook(name, module, run_scan):
+            def scan(u, delta, A, B, C, D=None, **kwargs):
+                sites = u.numel()
+                states = sites*A.shape[-1]
+                projection_width = module.dt_rank + 2*module.d_state
+                accumulate(projections, name + '.x_proj',
+                           _input_activity(u, sites*projection_width,
+                                           continuous=not module.dwconv2d_spiking))
+                # delta_low is the continuous output of x_proj. Its density is
+                # irrelevant because this projection is counted in full.
+                cost = sites*module.dt_rank
+                scans[name + '.dt_proj_macs'] = scans.get(name + '.dt_proj_macs', 0) + cost
+                counts = {
+                    'scan_recurrence_and_readout_macs': 2*states + (sites if D is not None else 0),
+                    'scan_standalone_multiplications': 3*states,
+                    'scan_exponential_elements': states + A.numel(),
+                    'scan_delta_bias_additions': sites if kwargs.get('delta_bias') is not None else 0,
+                    'scan_softplus_elements': sites if kwargs.get('delta_softplus') else 0,
+                }
+                for key, count in counts.items():
+                    scans[key] = scans.get(key, 0) + count
+                return run_scan(u, delta, A, B, C, D, **kwargs)
+            return scan
+
+        def count_elements(name):
+            def hook(module, args, output):
+                other_elements[name] = other_elements.get(name, 0) + output.numel()
             return hook
         def neuron_hook(name):
             def hook(module, args, output):
@@ -426,28 +486,105 @@ def measure_activity(model, inputs, *, training=False):
                 record['nonzero'] += int(torch.count_nonzero(value))
                 record['sum'] += float(value.sum())
             return hook
+        original_scans = []
+        from snn_nnunet.spikmamba import SpikeMambaLayer
+
         try:
             for name, module in probe.named_modules():
                 # Functional SSN internals are already accounted analytically.
                 internal = any(word in name for word in ('.spatial_kernels.', '.readout_gates.', '.memory_projection', '.attention.'))
-                if isinstance(module, (nn.Conv2d, nn.ConvTranspose2d)) and not internal:
-                    hooks.append(module.register_forward_hook(conv_hook(name)))
+                if isinstance(module, (nn.Conv2d, nn.ConvTranspose2d, nn.Linear)) and not internal:
+                    hooks.append(module.register_forward_hook(weighted_hook(name)))
                 if isinstance(module, (PLIFNode, SelectiveMultiTimescaleLIF)):
                     hooks.append(module.register_forward_hook(neuron_hook(name)))
+                if isinstance(module, (nn.GroupNorm, nn.LayerNorm, nn.GELU, nn.MaxPool2d)):
+                    hooks.append(module.register_forward_hook(count_elements(name)))
+                if isinstance(module, SpikeMambaLayer):
+                    original = module.selective_scan
+                    run_scan = original
+                    if inputs.device.type == 'cpu':
+                        from mamba_ssm.ops.selective_scan_interface import selective_scan_ref
+
+                        run_scan = selective_scan_ref
+                    module.selective_scan = scan_hook(name, module, run_scan)
+                    original_scans.append((module, original))
             with torch.no_grad():
                 output = probe(inputs, t0=0)
             output_shape = list(output.shape)
         finally:
             for handle in hooks:
                 handle.remove()
+            for module, original in original_scans:
+                module.selective_scan = original
         for record in neuron_activity.values():
             record['nonzero_fraction'] = record['nonzero']/record['elements']
             record['mean'] = record['sum']/record['elements']
             record['firing_rate'] = (record['mean'] if record['representation'] == 'spikes_before_dropout' else None)
+        weighted_layers = list(convolutions.values()) + list(projections.values())
+        for record in weighted_layers:
+            record['input_firing_rate'] = (record['nonzero_fraction']
+                                           if record['activity_based_ac_estimate'] is not None else None)
+        summary = {
+            'dense_convolution_macs': sum(row['dense_macs'] for row in convolutions.values()),
+            'continuous_convolution_macs': sum(row['dense_macs'] for row in convolutions.values()
+                                               if row['activity_based_ac_estimate'] is None),
+            'estimated_spike_convolution_acs': sum(
+                row['activity_based_ac_estimate'] for row in convolutions.values()
+                if row['activity_based_ac_estimate'] is not None),
+        }
+        scan_macs = sum(value for key, value in scans.items() if key.endswith('_macs'))
+        summary.update(
+            dense_forward_macs=sum(row['dense_macs'] for row in weighted_layers) + scan_macs,
+            continuous_forward_macs=sum(row['dense_macs'] for row in weighted_layers
+                                        if row['activity_based_ac_estimate'] is None) + scan_macs,
+            estimated_spike_forward_acs=sum(row['activity_based_ac_estimate'] or 0
+                                            for row in weighted_layers),
+        )
         return {'training': training, 'input_shape_bzchw': list(inputs.shape),
                 'output_shape_bczyx': output_shape, 'convolutions': convolutions,
+                'projections': projections, 'selective_scan': scans,
+                'other_layer_output_elements': other_elements,
+                'summary': summary,
                 'neuron_calls': neuron_calls, 'neuron_activity': neuron_activity,
-                'scope': 'observed input activity on supplied data; density-weighted AC estimate only'}
+                'scope': ('Forward MACs for convolutions, linear projections, and selective scan '
+                          'recurrence/readout; density-weighted AC estimate for binary inputs. '
+                          'Standalone arithmetic, activations, normalization and PLIF are outside '
+                          'the MAC totals.')}
+
+
+def profile_checkpoint(checkpoint_path, input_path, patch_shape, device):
+    """Profile inference on preprocessed nnU-Net data [C, spatial0, spatial1, spatial2]."""
+    from snn_nnunet.network_adapter import SNNConfig, build_core, to_core_layout
+
+    checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+    config = checkpoint['snn_config']
+    if config['model_name'] not in ('paper_unet', 'arch2'):
+        raise ValueError('Activity profiling requires a PaperUNet or Arch2 checkpoint')
+    model = build_core(SNNConfig.from_plans({'snn_config': config}))
+    weights = checkpoint['network_weights']
+    model.load_state_dict({name.removeprefix('_orig_mod.').removeprefix('core.'): value
+                           for name, value in weights.items()})
+    if input_path.suffix == '.b2nd':
+        import blosc2
+
+        data = blosc2.open(str(input_path), mode='r')
+    else:
+        data = np.load(input_path, mmap_mode='r', allow_pickle=False)
+    if len(data.shape) != 4 or data.shape[0] != config['num_input_channels']:
+        raise ValueError('Expected preprocessed input [C, spatial0, spatial1, spatial2]')
+    if patch_shape is None:
+        patch_shape = data.shape[1:]
+    if any(size <= 0 or size > extent for size, extent in zip(patch_shape, data.shape[1:])):
+        raise ValueError('Patch dimensions must be positive and fit in the input volume')
+    start = tuple((extent - size) // 2 for extent, size in zip(data.shape[1:], patch_shape))
+    region = tuple(slice(lo, lo + size) for lo, size in zip(start, patch_shape))
+    patch = np.array(data[(slice(None), *region)], dtype=np.float32, copy=True)
+    inputs = to_core_layout(torch.from_numpy(patch).unsqueeze(0), config['temporal_axis']).to(device)
+    report = measure_activity(model.to(device).eval(), inputs, fresh=False)
+    report.update(checkpoint=str(checkpoint_path), input=str(input_path),
+                  patch_start=list(start), patch_shape=list(patch_shape),
+                  model_name=config['model_name'], device=str(inputs.device))
+    return report
 
 
 def measure_cuda(model, shape, *, batch=1, training=False, warmup=3, repeats=10,
@@ -512,12 +649,24 @@ def main(argv=None):
     parser.add_argument('--shape', nargs=3, type=int, default=(81, 128, 128), metavar=('Z', 'H', 'W'))
     parser.add_argument('--output', type=Path, default=Path('analysis_results/bidirectional_costs/profile.json'))
     parser.add_argument('--activity-smoke', action='store_true', help='synthetic B1,Z3,H8,W8 eval/train probe only')
+    parser.add_argument('--checkpoint', type=Path, help='trusted nnU-Net PaperUNet or Arch2 checkpoint')
+    parser.add_argument('--input', type=Path, help='preprocessed nnU-Net image (.b2nd or .npy), channel first')
+    parser.add_argument('--patch-shape', type=int, nargs=3, help='center crop in native spatial order')
+    parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     parser.add_argument('--measure-cuda', action='store_true')
     parser.add_argument('--input-kind', choices=('patch', 'full-volume'), default='patch')
     parser.add_argument('--warmup', type=int, default=3)
     parser.add_argument('--repeats', type=int, default=10)
     args = parser.parse_args(argv)
     torch.set_num_threads(1)
+    if args.checkpoint or args.input:
+        if args.checkpoint is None or args.input is None:
+            parser.error('--checkpoint and --input must be specified together')
+        report = profile_checkpoint(args.checkpoint, args.input, args.patch_shape, args.device)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=2)+'\n')
+        print(f'Wrote {args.output}: {report["summary"]}')
+        return
     with torch.random.fork_rng():
         torch.manual_seed(42)
         variants = build_variants()

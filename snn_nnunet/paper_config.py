@@ -3,14 +3,14 @@ from collections.abc import Mapping
 from copy import deepcopy
 import math
 
-from snn_nnunet.recurrent_config import RECURRENT_DEFAULTS, ATTENTION_MODEL, normalize_recurrent_model, recurrent_options
+from snn_nnunet.recurrent_config import RECURRENT_DEFAULTS, CASCADE_MODEL, ATTENTION_MODEL, normalize_recurrent_model, recurrent_options
 
 BLOCK_NAMES = ('conv_block1', 'conv_block2', 'conv_block3',
                'deconv_block1', 'deconv1_conv', 'concat1_conv',
                'deconv_block2', 'deconv2_conv', 'concat2_conv',
                'deconv_block3', 'deconv3_conv')
 ENCODER_BLOCK_NAMES = BLOCK_NAMES[:3]
-NEURON_MODELS = ('plif', 'selective_multitimescale_lif', ATTENTION_MODEL)
+NEURON_MODELS = ('plif', 'selective_multitimescale_lif', CASCADE_MODEL, ATTENTION_MODEL)
 BIDIRECTIONAL_FUSIONS = ('conv_plif', 'or', 'Shared_SOMA')
 PLIF_DEFAULTS = {'init_tau': 2.0, 'surrogate_alpha': 2.0, 'detach_reset': True}
 PAPER_DEFAULTS = {
@@ -213,7 +213,7 @@ def paper_options(values):
     common = recurrent_options(neurons['multi_memory'])
     common.pop('selective_readout', None)
     neurons['multi_memory'] = common
-    if any(neuron_model(neurons, name) == 'selective_multitimescale_lif' for name in BLOCK_NAMES):
+    if any(neuron_model(neurons, name) in ('selective_multitimescale_lif', CASCADE_MODEL) for name in BLOCK_NAMES):
         # These gates apply only to selected plain selective cells.
         config = recurrent_options(dict(common, model='selective_multitimescale_lif',
                                         selective_readout=neurons['selective_readout']))

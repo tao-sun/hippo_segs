@@ -11,7 +11,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from snn_nnunet.precision import FP32Module, fp32_forward
-from snn_nnunet.recurrent_config import RECURRENT_DEFAULTS, ATTENTION_MODEL, normalize_recurrent_model, recurrent_options, initial_temporal_raw, initial_bounded_logit
+from snn_nnunet.recurrent_config import RECURRENT_DEFAULTS, CASCADE_MODEL, ATTENTION_MODEL, normalize_recurrent_model, recurrent_options, initial_temporal_raw, initial_bounded_logit
 from snn_nnunet.spike_neurons import PLIFNode
 
 
@@ -69,31 +69,65 @@ class SelectiveMultiTimescaleLIF(FP32Module):
         if type(channels) is not int or channels <= 0:
             raise ValueError('channels must be a positive integer')
         self.channels = channels
-        raw = initial_temporal_raw(self.config['lambda_init'])
-        self.temporal_raw = nn.Parameter(raw[:, None].repeat(1, channels))
+        self.cascaded = self.config['model'] == CASCADE_MODEL
+        if self.cascaded:
+            stages = self.config['cascade_stages']
+            self.compartment_names = tuple(f'stage_{i+1}' for i in range(stages))
+            self.state_names = tuple(f'{name}_memory' for name in self.compartment_names)
+            alpha = torch.linspace(.1, .9, stages, dtype=torch.float32).pow(self.config['gamma_exponent'])[:, None]
+            if not ((alpha > 0) & (alpha < 1)).all():
+                raise ValueError('gamma_exponent produces unrepresentable FP32 decay')
+            self.initial_coefficients = alpha.flatten().tolist()
+            if self.config['trainable_alpha']:
+                if self.config['alpha_per_channel']:
+                    alpha = alpha.repeat(1, channels)
+                self.temporal_raw = nn.Parameter(alpha.logit())
+            else:
+                self.register_buffer('temporal_raw', alpha)
+        else:
+            compartments = self.config['compartments']
+            if compartments != len(self.state_names):
+                self.compartment_names = tuple(f'parallel_{i+1}' for i in range(compartments))
+                self.state_names = tuple(f'{name}_memory' for name in self.compartment_names)
+            self.initial_coefficients = self.config['lambda_init']
+            raw = initial_temporal_raw(self.initial_coefficients)
+            self.temporal_raw = nn.Parameter(raw[:, None].repeat(1, channels))
+        stages = len(self.state_names)
         spatial = self.config['spatial_mixing']
         self.spatial_enabled = spatial['enabled']
         if self.spatial_enabled:
             eta = spatial['eta_init']
-            self.eta_logits = nn.Parameter(torch.full((3, channels), initial_bounded_logit(eta, 'eta_init')))
-            self.spatial_kernels = nn.ModuleList([BoundedDepthwiseConv(channels, spatial) for _ in range(3)])
+            self.eta_logits = nn.Parameter(torch.full((stages, channels), initial_bounded_logit(eta, 'eta_init')))
+            self.spatial_kernels = nn.ModuleList([BoundedDepthwiseConv(channels, spatial) for _ in range(stages)])
         else:
             self.register_parameter('eta_logits', None)
             self.spatial_kernels = nn.ModuleList()
         readout = self.config.get('selective_readout', RECURRENT_DEFAULTS['selective_readout'])
         self.selective_enabled = readout['enabled']
-        if self.selective_enabled:
-            self.readout_gates = nn.ModuleList([nn.Conv2d(2*channels, channels, 1) for _ in range(3)])
+        self.readout_gates = nn.ModuleList()
+        self.register_parameter('channelwise_gate_parameters', None)
+        self.register_parameter('static_gate_logits', None)
+        if not self.selective_enabled:
+            gate = readout['static_gate_init']
+            self.static_gate_logits = nn.Parameter(torch.full((stages, channels), initial_bounded_logit(gate, 'static_gate_init')))
+        elif readout['gate_projection'] == 'channelwise':
+            # Per stage: feature weight, memory weight, and bias for each channel.
+            self.channelwise_gate_parameters = nn.Parameter(torch.zeros(stages, 3, channels))
+        else:
+            self.readout_gates.extend(nn.Conv2d(2*channels, channels, 1) for _ in range(stages))
             for gate in self.readout_gates:
                 nn.init.zeros_(gate.weight)
                 nn.init.zeros_(gate.bias)
-            self.register_parameter('static_gate_logits', None)
-        else:
-            self.readout_gates = nn.ModuleList()
-            gate = readout['static_gate_init']
-            self.static_gate_logits = nn.Parameter(torch.full((3, channels), initial_bounded_logit(gate, 'static_gate_init')))
-        self.memory_projection = nn.Conv2d(channels, channels, 1, bias=False)
-        nn.init.xavier_uniform_(self.memory_projection.weight)
+        self.readout_projection = self.config['readout_projection'] if self.cascaded else 'dense'
+        self.memory_projection = None
+        self.register_parameter('readout_gamma', None)
+        if self.readout_projection == 'dense':
+            self.memory_projection = nn.Conv2d(channels, channels, 1, bias=False)
+            nn.init.xavier_uniform_(self.memory_projection.weight)
+        elif self.readout_projection == 'channelwise':
+            self.readout_gamma = nn.Parameter(
+                torch.full((1, channels, 1, 1), self.config['readout_gamma_init'])
+            )
         kwargs = {'init_tau': init_tau, 'detach_reset': detach_reset}
         if surrogate_function is not None:
             kwargs['surrogate_function'] = surrogate_function
@@ -114,6 +148,8 @@ class SelectiveMultiTimescaleLIF(FP32Module):
         return getattr(self.soma, 'v', None)
 
     def temporal_time_constants(self):
+        if self.cascaded:
+            return -self.temporal_coefficients().log().reciprocal()
         increments = F.softplus(self.temporal_raw.float())
         if torch.are_deterministic_algorithms_enabled():
             # PyTorch 2.5.1 rejects floating CUDA cumsum in strict mode,
@@ -127,6 +163,8 @@ class SelectiveMultiTimescaleLIF(FP32Module):
         return increments.cumsum(0) + 1e-6
 
     def temporal_coefficients(self):
+        if self.cascaded:
+            return self.temporal_raw.sigmoid() if self.config['trainable_alpha'] else self.temporal_raw
         return torch.exp(-self.temporal_time_constants().reciprocal())
 
     def mixing_coefficients(self):
@@ -150,6 +188,13 @@ class SelectiveMultiTimescaleLIF(FP32Module):
         self.soma.detach()
 
     def readout(self, features, memories):
+        if self.channelwise_gate_parameters is not None:
+            gates = []
+            parameters = self.channelwise_gate_parameters.float()[..., None, None]
+            for (feature_weight, memory_weight, bias), memory in zip(parameters, memories):
+                logits = torch.addcmul(bias, features, feature_weight)
+                gates.append(logits.addcmul(memory, memory_weight).sigmoid())
+            return tuple(gates)
         if self.selective_enabled:
             return tuple(F.conv2d(torch.cat((features, memory), 1), gate.weight.float(), gate.bias.float()).sigmoid()
                          for gate, memory in zip(self.readout_gates, memories))
@@ -163,7 +208,11 @@ class SelectiveMultiTimescaleLIF(FP32Module):
 
     def _project_memories(self, aggregate):
         """Project the memory readout before adding the local features."""
-        return F.conv2d(aggregate, self.memory_projection.weight.float())
+        if self.memory_projection is not None:
+            return F.conv2d(aggregate, self.memory_projection.weight.float())
+        if self.readout_gamma is not None:
+            return self.readout_gamma * aggregate
+        return aggregate
 
     @fp32_forward
     def forward(self, features, time_step):
@@ -171,7 +220,7 @@ class SelectiveMultiTimescaleLIF(FP32Module):
             raise ValueError(f'expected [B,{self.channels},H,W] features')
         if type(time_step) is not int or time_step < 0:
             raise ValueError('time_step must be a nonnegative integer')
-        memory = self.fast_memory
+        memory = getattr(self, self.state_names[0])
         changed = memory is not None and (memory.shape != features.shape or memory.device != features.device)
         if time_step == 0 or changed:
             self.reset()
@@ -179,7 +228,7 @@ class SelectiveMultiTimescaleLIF(FP32Module):
             raise ValueError('recurrent neuron requires consecutive slice offsets; reset for an independent patch')
         with torch.autocast(features.device.type, enabled=False):
             x = features.float()
-            if self.fast_memory is None:
+            if getattr(self, self.state_names[0]) is None:
                 for name in self.state_names:
                     setattr(self, name, torch.zeros_like(x))
                 # Preserve PLIF initialization even when a new shape starts at a nonzero offset.
@@ -187,13 +236,17 @@ class SelectiveMultiTimescaleLIF(FP32Module):
                     self.soma.init_neuro_states(features)
             lambdas = self.temporal_coefficients()
             etas = self.mixing_coefficients()
-            for r, name in enumerate(self.state_names):
-                previous = getattr(self, name)
+            old = self.memories
+            updated = []
+            for r, previous in enumerate(old):
                 if self.spatial_enabled:
                     eta = etas[r][None, :, None, None]
                     previous = (1-eta)*previous + eta*self.spatial_kernels[r](previous)
                 decay = lambdas[r][None, :, None, None]
-                setattr(self, name, decay*previous + (1-decay)*x)
+                drive = old[r-1] if self.cascaded and r > 0 else x
+                updated.append(decay*previous + (1-decay)*drive)
+            for name, value in zip(self.state_names, updated):
+                setattr(self, name, value)
             aggregate, gates = self._aggregate_memories(x, self.memories)
             projection = self._project_memories(aggregate)
             current = x + projection
@@ -239,12 +292,14 @@ class SelectiveMultiTimescaleLIF(FP32Module):
         stats = dict(self._activity)
         lambdas = self.temporal_coefficients()
         gaps = lambdas[1:] - lambdas[:-1]
-        stats['lambda/min_gap'] = gaps.amin()
+        if gaps.numel():
+            stats['lambda/min_gap'] = gaps.amin()
         stats['lambda/ordered'] = ((gaps > 0).all() & (lambdas > 0).all() & (lambdas < 1).all()).float()
-        stats['lambda/nearly_equal'] = (gaps < self.config['diagnostics']['near_lambda_gap']).float().mean()
+        if gaps.numel():
+            stats['lambda/nearly_equal'] = (gaps < self.config['diagnostics']['near_lambda_gap']).float().mean()
         for r, name in enumerate(self.compartment_names):
             stats.update(self._distribution(f'lambda/{name}', lambdas[r]))
-            if r < 2:
+            if r < len(gaps):
                 stats.update(self._distribution(f'lambda/gap_{name}', gaps[r]))
             if self.spatial_enabled:
                 stats.update(self._distribution(f'eta/{name}', self.mixing_coefficients()[r]))
@@ -252,10 +307,21 @@ class SelectiveMultiTimescaleLIF(FP32Module):
                 stats[f'kernel/{name}/l1_max'] = norm.amax()
             if not self.selective_enabled:
                 stats.update(self._distribution(f'static_gate/{name}', self.static_gate_logits[r].sigmoid()))
-        groups = {'temporal': [self.temporal_raw], 'eta': [self.eta_logits] if self.spatial_enabled else [],
+        if self.channelwise_gate_parameters is not None:
+            gate_parameters = [self.channelwise_gate_parameters]
+        elif self.selective_enabled:
+            gate_parameters = list(self.readout_gates.parameters())
+        else:
+            gate_parameters = [self.static_gate_logits]
+        projection_parameters = []
+        if self.memory_projection is not None:
+            projection_parameters = list(self.memory_projection.parameters())
+        elif self.readout_gamma is not None:
+            projection_parameters = [self.readout_gamma]
+        groups = {'temporal': [self.temporal_raw] if self.temporal_raw.requires_grad else [], 'eta': [self.eta_logits] if self.spatial_enabled else [],
                   'kernels': list(self.spatial_kernels.parameters()),
-                  'gates': list(self.readout_gates.parameters()) if self.selective_enabled else [self.static_gate_logits],
-                  'projection': list(self.memory_projection.parameters()), 'soma': list(self.soma.parameters())}
+                  'gates': gate_parameters,
+                  'projection': projection_parameters, 'soma': list(self.soma.parameters())}
         for name, parameters in groups.items():
             if not parameters:
                 continue

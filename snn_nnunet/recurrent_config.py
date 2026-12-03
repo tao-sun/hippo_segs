@@ -4,6 +4,7 @@ from copy import deepcopy
 import math
 
 
+CASCADE_MODEL = 'cascaded_multitimescale_lif'
 ATTENTION_MODEL = 'MultiMemoryLinearAttentionLIF'
 
 
@@ -13,6 +14,8 @@ def normalize_recurrent_model(value):
 
 RECURRENT_DEFAULTS = {
     'model': 'selective_multitimescale_lif', 'compartments': 3,
+    'cascade_stages': 3, 'gamma_exponent': .15, 'trainable_alpha': False,
+    'alpha_per_channel': False,
     'lambda_init': [.50, .80, .95],
     'temporal_weight_decay': True,
     'temporal_fptt_regularization': True,
@@ -22,10 +25,12 @@ RECURRENT_DEFAULTS = {
         'kernel_surround_init': .001, 'max_kernel_l1_norm': 1.,
     },
     'selective_readout': {
-        'enabled': True, 'gate': 'sigmoid', 'gate_kernel_size': 1,
+        'enabled': True, 'gate': 'sigmoid', 'gate_projection': 'dense', 'gate_kernel_size': 1,
         'gate_init': 'zeros', 'static_gate_init': .5, 'fusion': 'weighted_sum',
     },
     'memory_projection': {'kernel_size': 1, 'bias': False, 'init': 'xavier_uniform'},
+    'readout_projection': 'dense',
+    'readout_gamma_init': 1.0,
     # Missing values in legacy saved plans retain the original unit residual.
     'attention_gamma': 1.,
     'attention_gamma_mode': 'fixed',
@@ -34,6 +39,21 @@ RECURRENT_DEFAULTS = {
     'diagnostics': {'every_n_windows': 100, 'near_lambda_gap': .001,
                     'growth_ratio_threshold': 100.},
 }
+
+
+def _log_spaced_lambda_init(compartments):
+    """Space the time constants geometrically between the baseline endpoints."""
+    fast, slow = .50, .95
+    tau_min, tau_max = -1 / math.log(fast), -1 / math.log(slow)
+    if compartments == 1:
+        tau_mid = math.sqrt(tau_min * tau_max)
+        return [math.exp(-1 / tau_mid)]
+    tau_ratio = (tau_max / tau_min) ** (1 / (compartments - 1))
+    intermediate = [
+        math.exp(-1 / (tau_min * tau_ratio ** i))
+        for i in range(1, compartments - 1)
+    ]
+    return [fast, *intermediate, slow]
 
 
 def initial_temporal_raw(coefficients):
@@ -94,8 +114,20 @@ def recurrent_options(value):
                 or (v > high if inclusive_high else v >= high)):
             raise ValueError(f'recurrent_neuron.{key} is outside its supported range')
 
-    if result['model'] not in ('selective_multitimescale_lif', ATTENTION_MODEL):
+    if result['model'] not in ('selective_multitimescale_lif', CASCADE_MODEL, ATTENTION_MODEL):
         raise ValueError('Unsupported recurrent neuron model')
+    if type(result['cascade_stages']) is not int or result['cascade_stages'] < 1:
+        raise ValueError('cascade_stages must be a positive integer')
+    number(result, 'gamma_exponent', 0, float('inf'))
+    for key in ('trainable_alpha', 'alpha_per_channel'):
+        if type(result[key]) is not bool:
+            raise ValueError(f'{key} must be boolean')
+    if result['readout_projection'] not in ('dense', 'channelwise', 'identity'):
+        raise ValueError('recurrent_neuron.readout_projection must be dense, channelwise or identity')
+    gamma_init = result['readout_gamma_init']
+    if type(gamma_init) not in (int, float) or not math.isfinite(gamma_init):
+        raise ValueError('recurrent_neuron.readout_gamma_init must be a finite number')
+    result['readout_gamma_init'] = float(gamma_init)
     gamma = result['attention_gamma']
     if type(gamma) not in (int, float) or not math.isfinite(gamma) or gamma < 0:
         raise ValueError('recurrent_neuron.attention_gamma must be a finite nonnegative number')
@@ -108,13 +140,20 @@ def recurrent_options(value):
     if result['attention_gamma_mode'] == 'learnable_per_channel' and not 0 <= init <= 1:
         raise ValueError('recurrent_neuron.attention_gamma_init must be in [0, 1]')
     result['attention_gamma_init'] = float(init)
-    for key in ('compartments', 'memory_dtype', 'direction'):
+    compartments = result['compartments']
+    if type(compartments) is not int or compartments < 1:
+        raise ValueError('recurrent_neuron.compartments must be a positive integer')
+    if result['model'] == ATTENTION_MODEL:
+        fixed(result, 'compartments', RECURRENT_DEFAULTS['compartments'])
+    for key in ('memory_dtype', 'direction'):
         fixed(result, key, RECURRENT_DEFAULTS[key])
     init = result['lambda_init']
-    if (not isinstance(init, (list, tuple)) or len(init) != 3
+    if isinstance(init, str) and init == 'auto':
+        init = _log_spaced_lambda_init(compartments)
+    if (not isinstance(init, (list, tuple)) or len(init) != compartments
             or any(type(x) not in (int, float) or not math.isfinite(x) or not 0 < x < 1 for x in init)
-            or not init[0] < init[1] < init[2]):
-        raise ValueError('lambda_init must contain three strictly increasing values in (0,1)')
+            or any(left >= right for left, right in zip(init, init[1:]))):
+        raise ValueError(f'lambda_init must contain {compartments} strictly increasing values in (0,1)')
     # The epsilon in tau_f is numerical protection, not a minimum decay gap.
     if -1 / math.log(init[0]) <= 1e-6:
         raise ValueError('lambda_init is too small for the supported tau precision')
@@ -128,6 +167,9 @@ def recurrent_options(value):
             if key in ('enabled',):
                 if type(result[section][key]) is not bool:
                     raise ValueError(f'{section}.{key} must be a boolean')
+            elif key == 'gate_projection':
+                if result[section][key] not in ('dense', 'channelwise'):
+                    raise ValueError('selective_readout.gate_projection must be dense or channelwise')
             elif key not in ('eta_init', 'kernel_center_init', 'kernel_surround_init',
                              'max_kernel_l1_norm', 'static_gate_init'):
                 fixed(result[section], key, default)
