@@ -168,12 +168,16 @@ class SNNConfig:
         from snn_nnunet.reproducibility import validate_policy
         validate_policy(data['seed'], data['deterministic'], data['augmentation_workers'])
 
-        if data["model_name"] not in {"orig", "shallow", "medium", "deep", "paper_unet", "arch2"}:
-            raise ValueError("model_name must be orig, shallow, medium, deep, paper_unet, or arch2")
+        if data["model_name"] not in {"orig", "shallow", "medium", "deep", "paper_unet", "arch2", "spiking_unet"}:
+            raise ValueError("model_name must be orig, shallow, medium, deep, paper_unet, arch2, or spiking_unet")
         kwargs = data["model_kwargs"]
         if not isinstance(kwargs, Mapping):
             raise ValueError("model_kwargs must be a mapping")
-        if data["model_name"] == "arch2":
+        if data["model_name"] == "spiking_unet":
+            from snn_nnunet.spiking_unet import spiking_unet_options
+            # Unversioned saved plans used bare transposed convolutions.
+            kwargs = spiking_unet_options({'architecture_version': 1, **kwargs})
+        elif data["model_name"] == "arch2":
             from snn_nnunet.arch2_config import arch2_options
             kwargs = arch2_options(kwargs)
         elif data["model_name"] == "paper_unet":
@@ -324,6 +328,9 @@ class SNNConfig:
 
 def build_core(config: SNNConfig) -> nn.Module:
     kwargs = dict(config.model_kwargs)
+    if config.model_name == 'spiking_unet':
+        from snn_nnunet.spiking_unet import SpikingUNet
+        return SpikingUNet(out_channels=config.num_output_channels, **kwargs)
     if config.model_name == 'arch2':
         from snn_nnunet.arch2 import Arch2
         return Arch2(out_channels=config.num_output_channels, **kwargs)
@@ -423,8 +430,8 @@ class SNNnnUNetAdapter(FP32Module):
         self._check_input(x)
         if type(return_auxiliary) is not bool:
             raise ValueError('return_auxiliary must be boolean')
-        if return_auxiliary and self.config.model_name not in {'paper_unet', 'arch2'}:
-            raise ValueError('return_auxiliary is supported only for paper_unet or arch2')
+        if return_auxiliary and self.config.model_name not in {'paper_unet', 'arch2', 'spiking_unet'}:
+            raise ValueError('return_auxiliary is supported only for paper_unet, arch2, or spiking_unet')
         size = self.k if chunk_size is None else chunk_size
         if type(size) is not int or size <= 0:
             raise ValueError("chunk_size must be a positive integer")
@@ -444,7 +451,7 @@ class SNNnnUNetAdapter(FP32Module):
                                                return_auxiliary=return_auxiliary))
         if return_auxiliary:
             return tuple(torch.cat([output[head] for output in outputs], dim=2 + self.temporal_axis)
-                         for head in range(3))
+                         for head in range(len(outputs[0])))
         return torch.cat(outputs, dim=2 + self.temporal_axis)
 
     def detach_states(self) -> None:

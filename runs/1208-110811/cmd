@@ -1,0 +1,1 @@
+sbatch  train_nnunet_cslab.sbatch

@@ -61,7 +61,8 @@ class SelectiveMultiTimescaleLIF(FP32Module):
     state_names = ('fast_memory', 'medium_memory', 'slow_memory')
     compartment_names = ('fast', 'medium', 'slow')
 
-    def __init__(self, channels, config, *, init_tau=2., surrogate_function=None, detach_reset=True):
+    def __init__(self, channels, config, *, init_tau=2., surrogate_function=None, detach_reset=True,
+                 w_per_channel=False):
         super().__init__()
         self.config = recurrent_options(config)
         if self.config is None:
@@ -74,9 +75,12 @@ class SelectiveMultiTimescaleLIF(FP32Module):
             stages = self.config['cascade_stages']
             self.compartment_names = tuple(f'stage_{i+1}' for i in range(stages))
             self.state_names = tuple(f'{name}_memory' for name in self.compartment_names)
-            alpha = torch.linspace(.1, .9, stages, dtype=torch.float32).pow(self.config['gamma_exponent'])[:, None]
-            if not ((alpha > 0) & (alpha < 1)).all():
-                raise ValueError('gamma_exponent produces unrepresentable FP32 decay')
+            if self.config['alpha_init'] is None:
+                alpha = torch.linspace(.1, .9, stages, dtype=torch.float32).pow(self.config['gamma_exponent'])[:, None]
+                if not ((alpha > 0) & (alpha < 1)).all():
+                    raise ValueError('gamma_exponent produces unrepresentable FP32 decay')
+            else:
+                alpha = torch.full((stages, 1), self.config['alpha_init'], dtype=torch.float32)
             self.initial_coefficients = alpha.flatten().tolist()
             if self.config['trainable_alpha']:
                 if self.config['alpha_per_channel']:
@@ -131,7 +135,7 @@ class SelectiveMultiTimescaleLIF(FP32Module):
         kwargs = {'init_tau': init_tau, 'detach_reset': detach_reset}
         if surrogate_function is not None:
             kwargs['surrogate_function'] = surrogate_function
-        self.soma = PLIFNode(**kwargs)
+        self.soma = PLIFNode(channels=channels, w_per_channel=w_per_channel, **kwargs)
         for name in self.state_names:
             self.register_buffer(name, None, persistent=False)
         self._next_step = None

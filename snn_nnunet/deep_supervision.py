@@ -11,12 +11,13 @@ def deep_supervision_loss(outputs, target, loss, weights, *, temporal_axis=0, sp
     target to that same grid before nearest-exact reduction, so odd dimensions
     keep the decoder's coordinates. Equal-sized outputs retain legacy behavior.
     """
-    if not isinstance(outputs, tuple) or len(outputs) != 3:
-        raise ValueError('deep supervision requires main, half and quarter logits')
-    if (not isinstance(weights, (list, tuple)) or len(weights) != 3
-            or any(type(w) not in (int, float) or not math.isfinite(w) or w <= 0 for w in weights)
+    if not isinstance(outputs, tuple) or len(outputs) not in (3, 5):
+        raise ValueError('deep supervision requires three or five scales')
+    if (not isinstance(weights, (list, tuple)) or len(weights) != len(outputs)
+            or any(type(w) not in (int, float) or not math.isfinite(w) or w < 0 for w in weights)
+            or weights[0] <= 0 or (len(outputs) == 3 and 0 in weights)
             or not math.isfinite(sum(weights))):
-        raise ValueError('deep supervision requires three positive finite loss weights')
+        raise ValueError('deep supervision requires one finite nonnegative weight per scale and a positive main weight')
     if type(temporal_axis) is not int or temporal_axis not in (0, 1, 2):
         raise ValueError('temporal_axis must be 0, 1 or 2')
     if type(spatial_stride) is not int or spatial_stride < 1:

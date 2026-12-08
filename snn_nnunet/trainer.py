@@ -36,6 +36,25 @@ _CHECKPOINT_CONFIG_FIELDS = (
 )
 
 
+@torch.no_grad()
+def _clip_gradient_norm(network, max_norm):
+    """Clip the global L2 norm of the FP32 gradients on this training rank."""
+    grads = [p.grad for p in network.parameters() if p.grad is not None]
+    if not grads:
+        return
+    norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads, 2)))
+    if not torch.isfinite(norm):
+        # Squaring a finite FP32 gradient can overflow before clipping.
+        norms = torch.stack([torch.linalg.vector_norm(g, dtype=torch.float64) for g in grads])
+        norm = torch.linalg.vector_norm(norms)
+        if not torch.isfinite(norm):
+            names = [name for name, p in network.named_parameters() if p.grad is not None]
+            invalid = [name for name, finite in zip(names, norms.isfinite().tolist()) if not finite]
+            raise FloatingPointError(f"Non-finite gradients in: {', '.join(invalid)}")
+    scale = (max_norm / (norm + 1e-6)).clamp(max=1)
+    torch._foreach_mul_(grads, scale)
+
+
 class nnUNetTrainerSNNFPTT(nnUNetTrainer):
     """Construct the sequential adapter while reusing nnU-Net training services."""
 
@@ -353,7 +372,7 @@ class nnUNetTrainerSNNFPTT(nnUNetTrainer):
                 state.update(fptt.export_fptt_tensors(self._get_adapter()))
             checkpoint["fptt_state"] = state
             checkpoint['reproducibility'] = self.reproducibility
-            if self.snn_config.model_name in {"paper_unet", "arch2"}:
+            if self.snn_config.model_name in {"paper_unet", "arch2", "spiking_unet"}:
                 checkpoint["snn_config"] = self.snn_config.to_dict()
             torch.save(checkpoint, temporary)
             os.replace(temporary, filename)
@@ -372,11 +391,10 @@ class nnUNetTrainerSNNFPTT(nnUNetTrainer):
         for field in ('seed', 'deterministic', 'augmentation_workers', 'overfit_num_volumes'):
             if getattr(restored_policy, field) != getattr(self.snn_config, field):
                 raise ValueError(f'Checkpoint {field} differs from the current reproducibility policy')
-        if (self.snn_config.model_name in {"paper_unet", "arch2"}
-                or saved_config.get("model_name") in {"paper_unet", "arch2"}):
+        if (self.snn_config.model_name in {"paper_unet", "arch2", "spiking_unet"}
+                or saved_config.get("model_name") in {"paper_unet", "arch2", "spiking_unet"}):
             restored = SNNConfig.from_plans(saved_plans)
-            architecture = ('arch2' if 'arch2' in (restored.model_name, self.snn_config.model_name)
-                            else 'paper_unet')
+            architecture = self.snn_config.model_name
             if (restored.model_name != self.snn_config.model_name or
                     restored.bidirectional != self.snn_config.bidirectional or
                     restored.bidirectional_fusion != self.snn_config.bidirectional_fusion or
@@ -491,7 +509,7 @@ class nnUNetTrainerSNNFPTT(nnUNetTrainer):
                 frequency = cell.config["diagnostics"]["every_n_windows"]
                 cell.collect_diagnostics = bool(frequency and window_index % frequency == 0)
             supervision = (config.model_kwargs.get('deep_supervision', {})
-                           if config.model_name in {'paper_unet', 'arch2'} else {})
+                           if config.model_name in {'paper_unet', 'arch2', 'spiking_unet'} else {})
             kwargs = {'return_auxiliary': True} if supervision.get('enabled', False) else {}
             logits = self.network(data_window, t0=t0, chunk_size=window_length, **kwargs)
             if supervision.get('enabled', False):
@@ -500,7 +518,7 @@ class nnUNetTrainerSNNFPTT(nnUNetTrainer):
                                                   temporal_axis=axis,
                                                   spatial_stride=(config.model_kwargs['patch_size']
                                                       if config.model_name == 'arch2'
-                                                      else config.model_kwargs['pool']['stride']))
+                                                      else config.model_kwargs.get('pool', {'stride': 2})['stride']))
             else:
                 task_loss = self.loss(logits, target_window)
             regularization = torch.zeros_like(task_loss)
@@ -516,9 +534,7 @@ class nnUNetTrainerSNNFPTT(nnUNetTrainer):
                 )
 
             total_loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                self.network.parameters(), 12, error_if_nonfinite=True
-            )
+            _clip_gradient_norm(self.network, 12)
             self.optimizer.step()
             for _, cell in recurrent_cells:
                 if getattr(cell, 'is_linear_attention', False):
@@ -567,7 +583,7 @@ class nnUNetTrainerSNNFPTT(nnUNetTrainer):
         if self.snn_config.overfit_num_volumes:
             return self._evaluate_overfit()
         geometry = nullcontext()
-        if self.snn_config.model_name in {"paper_unet", "arch2"}:
+        if self.snn_config.model_name in {"paper_unet", "arch2", "spiking_unet"}:
             from snn_nnunet.custom_full_validation import temporary_patch_size
             geometry = temporary_patch_size(self.configuration_manager, self.snn_config.validation_patch_size)
         with geometry, native_fp32_predictor(), native_empty_dice_evaluation():

@@ -104,6 +104,7 @@ def selective_cost(cell, sites):
 def parameter_formula(model):
     """Independent formulas for this fixed graph; checked against parameters()."""
     opts = model.options
+    w_per_channel = opts['neurons']['plif']['w_per_channel']
     e1, e2, e3 = opts['encoder_channels']
     d1, d2, d3 = opts['decoder_channels']
     out_channels = model.class_conv.conv.out_channels
@@ -120,7 +121,7 @@ def parameter_formula(model):
         neuron = getattr(model, name).spike_neurons
         if isinstance(neuron, SelectiveMultiTimescaleLIF):
             compartments = len(neuron.state_names)
-            total += 1  # Somatic PLIF.
+            total += outgoing if w_per_channel else 1  # Somatic PLIF.
             if neuron.readout_projection == 'dense':
                 total += outgoing**2
             elif neuron.readout_projection == 'channelwise':
@@ -142,14 +143,14 @@ def parameter_formula(model):
             else:
                 total += compartments * outgoing
         elif isinstance(neuron, PLIFNode):
-            total += 1
+            total += outgoing if w_per_channel else 1
     total += d3*out_channels*opts['head']['kernel_size']**2
     total += out_channels if opts['head']['bias'] else 0
-    total += 1  # Continuous voltage head has a learned PLIF time constant.
+    total += out_channels if opts['head']['plif']['w_per_channel'] else 1
     if model.deep_supervision_enabled:
         total += out_channels * (d1 + d2 + 2)  # Two 1x1 heads, including biases.
     if getattr(model, 'bidirectional', False) and model.bidirectional_fusion == 'conv_plif':
-        total += sum(2*c*c+1 + (2*c if opts['normalization']['affine'] else 0)
+        total += sum(2*c*c + (c if w_per_channel else 1) + (2*c if opts['normalization']['affine'] else 0)
                      for index, c in enumerate((e1, e2, e3), 1)
                      if f'conv_block{index}' in model.bidirectional_blocks)
     if model.temporal_mamba_enabled:

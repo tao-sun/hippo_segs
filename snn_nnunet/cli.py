@@ -98,7 +98,8 @@ def _add_training_config(parser: argparse.ArgumentParser) -> None:
     parser.set_defaults(bidirectional=None)
     parser.add_argument('--bidirectional-fusion', metavar='{OR,conv_PLIF,Shared_SOMA}',
                         help='plain SiLIF encoder fusion; PLIF/attention stay forward-only; ignored when bidirectional is disabled')
-    parser.add_argument("--model", choices=("orig", "shallow", "medium", "deep", "paper_unet", "arch2"), default="orig")
+    parser.add_argument("--model", choices=("orig", "shallow", "medium", "deep", "paper_unet", "arch2", "spiking_unet"), default="orig")
+    parser.add_argument('--spiking-unet', type=json.loads, help='Spiking nnU-Net stage options')
     parser.add_argument('--arch2', type=json.loads, help='Arch2 options supplied by snn.arch2 in the experiment YAML')
     parser.add_argument("--paper-unet", type=json.loads, help="Paper U-Net options; normally supplied by unet_config.yaml")
     for key in ("fptt_alpha", "fptt_beta", "fptt_rho", "fptt_lambda"):
@@ -344,15 +345,13 @@ def _requested_config(args: argparse.Namespace, plans_path: Path) -> dict:
     with plans_path.open(encoding="utf-8") as stream:
         plans = json.load(stream)
     saved = plans.get("snn_config", {})
-    reuse_saved_paper = (isinstance(saved, dict) and saved.get("model_name") == "paper_unet"
-                        and getattr(args, "paper_unet", None) is None)
-    reuse_saved_arch2 = (isinstance(saved, dict) and saved.get('model_name') == 'arch2'
-                         and getattr(args, 'arch2', None) is None)
-    if ((args.model == "paper_unet" and not args.continue_training and not reuse_saved_paper)
-            or (args.model == 'arch2' and not args.continue_training and not reuse_saved_arch2)):
+    dedicated = args.model in {'paper_unet', 'arch2', 'spiking_unet'}
+    reuse_saved = (isinstance(saved, dict) and saved.get('model_name') == args.model
+                   and getattr(args, args.model, None) is None)
+    if dedicated and not args.continue_training and not reuse_saved:
         from copy import deepcopy
         from snn_nnunet.prepare_plans import DEFAULT_SNN_CONFIG
-        # Fresh paper runs replace the architecture stored in shared preparation
+        # Fresh dedicated runs replace the architecture stored in shared preparation
         # plans. Validate the requested model, not the previous experiment's kwargs.
         config = deepcopy(DEFAULT_SNN_CONFIG)
     else:
@@ -376,19 +375,24 @@ def _requested_config(args: argparse.Namespace, plans_path: Path) -> dict:
         value = getattr(args, key, None)
         if value is not None:
             config[key] = value
-    if args.model != 'arch2' and getattr(args, 'arch2', None) is not None:
-        raise ValueError('--arch2 requires --model arch2')
-    if args.model == 'arch2':
-        from snn_nnunet.arch2_config import arch2_options
+    for variant in ('arch2', 'spiking_unet'):
+        if args.model != variant and getattr(args, variant, None) is not None:
+            raise ValueError(f'--{variant.replace("_", "-")} requires --model {variant}')
+    if args.model in {'arch2', 'spiking_unet'}:
         from snn_nnunet.model import ARCHITECTURE_DEFAULTS
         legacy_keys = set(ARCHITECTURE_DEFAULTS) | {'output_spiking', 'paper_unet', 'recurrent_neuron'}
         incompatible = [key for key, value in vars(args).items()
                         if value is not None and (key in legacy_keys or key.startswith(('spatial_', 'temporal_mamba')))]
         if incompatible:
-            raise ValueError(f'arch2: incompatible options {incompatible}')
-        supplied = getattr(args, 'arch2', None)
-        source = saved.get('model_kwargs', {}) if saved.get('model_name') == 'arch2' else {}
-        config['model_kwargs'] = arch2_options(source if supplied is None else supplied)
+            raise ValueError(f'{args.model}: incompatible options {incompatible}')
+        supplied = getattr(args, args.model, None)
+        source = saved.get('model_kwargs', {}) if saved.get('model_name') == args.model else {}
+        config['model_kwargs'] = source if supplied is None else supplied
+        if args.model == 'spiking_unet' and not args.continue_training:
+            from snn_nnunet.spiking_unet import spiking_unet_options
+            config['model_kwargs'] = spiking_unet_options(config['model_kwargs'])
+        elif args.model == 'spiking_unet' and supplied is not None:
+            config['model_kwargs'] = {'architecture_version': source.get('architecture_version', 1), **supplied}
         return SNNConfig.from_plans({'snn_config': config}).to_dict()
     if args.model == "paper_unet":
         from snn_nnunet.paper_config import paper_options
@@ -580,7 +584,7 @@ def _custom_patch_args(args: argparse.Namespace) -> list[str]:
     from snn_nnunet.network_adapter import SNNConfig
 
     policy = SNNConfig.from_plans(json.loads(_plans_path(args.dataset_id).read_text()))
-    if policy.model_name != "paper_unet":
+    if policy.model_name not in {"paper_unet", "spiking_unet"}:
         return []
     patch = getattr(args, "validation_patch_size", None) or policy.validation_patch_size
     return ["--patch-size", *map(str, patch)]

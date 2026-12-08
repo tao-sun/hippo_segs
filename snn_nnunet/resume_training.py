@@ -194,7 +194,7 @@ def _resume(run_dir: Path, epochs: int, fold: int, check_only: bool,
             '--trainer', 'nnUNetTrainerSNNFPTT', '--plans', 'SNNPlans',
             '--configuration', '3d_fullres',
             *(['--patch-size', *map(str, trainer.snn_config.validation_patch_size)]
-              if trainer.snn_config.model_name == 'paper_unet' else []),
+              if trainer.snn_config.model_name in {'paper_unet', 'spiking_unet'} else []),
         ])
 
 

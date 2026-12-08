@@ -12,7 +12,7 @@ BLOCK_NAMES = ('conv_block1', 'conv_block2', 'conv_block3',
 ENCODER_BLOCK_NAMES = BLOCK_NAMES[:3]
 NEURON_MODELS = ('plif', 'selective_multitimescale_lif', CASCADE_MODEL, ATTENTION_MODEL)
 BIDIRECTIONAL_FUSIONS = ('conv_plif', 'or', 'Shared_SOMA')
-PLIF_DEFAULTS = {'init_tau': 2.0, 'surrogate_alpha': 2.0, 'detach_reset': True}
+PLIF_DEFAULTS = {'init_tau': 2.0, 'surrogate_alpha': 2.0, 'detach_reset': True, 'w_per_channel': False}
 PAPER_DEFAULTS = {
     'encoder_channels': [32, 64, 128], 'decoder_channels': [128, 128, 128],
     'encoder_spiking': True, 'decoder_spiking': True,
@@ -99,8 +99,9 @@ def plif_options(values, *, head=False):
     result = _merge(defaults, values, 'plif')
     _number(result['init_tau'], 'init_tau', 1., True)
     _number(result['surrogate_alpha'], 'surrogate_alpha', 0., True)
-    if type(result['detach_reset']) is not bool:
-        raise ValueError('detach_reset must be boolean')
+    for key in ('detach_reset', 'w_per_channel'):
+        if type(result[key]) is not bool:
+            raise ValueError(f'{key} must be boolean')
     if head:
         _number(result['v_threshold'], 'v_threshold', 0., True)
         if result['v_reset'] is not None:

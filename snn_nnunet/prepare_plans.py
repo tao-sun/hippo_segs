@@ -57,7 +57,7 @@ def _compatibility_config(plans: Mapping[str, Any]) -> dict[str, Any]:
     # Resolve whole-sequence policies against geometry before comparing saved
     # trainer plans with callers that still supply a baseline window length.
     result["snn_config"] = SNNConfig.from_plans(result).to_dict()
-    if result['snn_config']['model_name'] == 'arch2':
+    if result['snn_config']['model_name'] in {'arch2', 'spiking_unet'}:
         return result
     result["snn_config"]["model_kwargs"].setdefault("spatial_output_spiking", False)
     result["snn_config"]["model_kwargs"].setdefault("neuron_model", "plif")

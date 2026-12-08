@@ -1,0 +1,54 @@
+family: snn
+dataset_id: 1  # 1 = BraTS24, 2 = BraTS23
+fold: 0
+gpus: 2
+# Il launcher sostituisce {convlstm_suffix} con _convlstm quando la cella è attiva,
+# altrimenti con la stringa vuota. Ogni esperimento ha la propria directory.
+dataset_paths:
+  1:
+    data_partition: data_partitions/brats24_patient_seed42
+    run_dir: results/brats24_nnunet_CMMLIF1stage_spatial_01_ds_pw/outer_fold_0
+  2:
+    data_partition: data_partitions/brats23_patient_seed42
+    run_dir: results/brats23_nnunet{convlstm_suffix}/outer_fold_0
+snn:
+  variant: spiking_unet
+  training_patch_size: [128, 128, 128]
+  validation_patch_size: [128, 128, 128]
+  temporal_axis: 0
+  # 81 slice per aggiornamento, come nella baseline. H e C ripartono da zero
+  # a ogni nuova patch; tra finestre della stessa patch si tronca solo il gradiente.
+  k: 81
+  batch_size: 4  # Globale, suddiviso tra le GPU.
+  epochs: 400
+  lr: 0.01
+  validation_every: 50
+  use_fptt: false
+  seed: 42
+  spiking_unet:
+    # true: PLIF dopo entrambe le conv. false: LeakyReLU originale.
+    encoder_spiking: true
+    # true: anche ConvTranspose2d -> InstanceNorm2d -> PLIF prima di ogni skip.
+    decoder_spiking: true
+    convlstm:
+      enabled: false  # Una cella 2D tra encoder e decoder. Usa la finestra TBPTT snn.k.
+    # Sostituisce solo il secondo PLIF negli stadi indicati, es. [E3, E6, D1].
+    # E1..E6: ingresso -> bottleneck. D1..D5: bottleneck -> piena risoluzione.
+    # D1 è il primo stadio del decoder: risale da E6 e riceve la skip da E5.
+    cmmlif_stages: [E1, E2, E3, E4, E5, E6]
+    plif:
+      init_tau: 2.0
+      surrogate_alpha: 2.0
+      detach_reset: true
+      # true = un w per canale, false = un w per modulo PLIF (anche nel soma CMMLIF).
+      w_per_channel: false
+    cmmlif:
+      cascade_stages: 1
+      trainable_alpha: true
+      alpha_per_channel: true
+      spatial_mixing: {enabled: true}
+      readout_projection: channelwise
+      selective_readout: {gate_projection: channelwise}
+    deep_supervision:
+      enabled: true
+      weights: [1, 0.5, 0.25, 0.125, 0]  # D5 -> D1

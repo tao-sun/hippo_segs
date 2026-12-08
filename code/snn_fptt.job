@@ -1,0 +1,115 @@
+#!/bin/bash
+#SBATCH --job-name=spikMamba_fptt
+#SBATCH --output=slurm_output_sagittal_spikMamba%j.out
+#SBATCH --error=slurm_output_sagittal_spikMamba%j.err
+#SBATCH --time=5-00:00:00
+#SBATCH --partition=gpu_h100
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=60
+#SBATCH --gpus=4
+#SBATCH --mem=64G
+
+set -euo pipefail
+
+echo "Loading modules..."
+module purge
+if module -t avail cuda/11.8 2>&1 | grep -q "^cuda/11.8$"; then
+    module load cuda/11.8
+fi
+if module -t avail cudnn/8.2.4 2>&1 | grep -q "^cudnn/8.2.4$"; then
+    module load cudnn/8.2.4
+fi
+echo "Modules loaded."
+
+cd "$SLURM_SUBMIT_DIR"
+
+VENV_DIR="$SLURM_SUBMIT_DIR/.venv"
+PYTHON_BIN="$VENV_DIR/bin/python"
+ACCELERATE_BIN="$VENV_DIR/bin/accelerate"
+
+if [[ ! -x "$PYTHON_BIN" ]]; then
+    echo "ERROR: uv virtual environment not found at $VENV_DIR" >&2
+    echo "Run 'uv sync --frozen --python 3.9' before submitting the job." >&2
+    exit 1
+fi
+
+if [[ ! -x "$ACCELERATE_BIN" ]]; then
+    echo "ERROR: accelerate is not installed in $VENV_DIR" >&2
+    exit 1
+fi
+
+export VIRTUAL_ENV="$VENV_DIR"
+export PATH="$VENV_DIR/bin:$PATH"
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export PYTHONUNBUFFERED=1
+
+echo "Using virtual environment: $VIRTUAL_ENV"
+"$PYTHON_BIN" --version
+
+CONFIG_PATH="${1:-$SLURM_SUBMIT_DIR/experiments_snn_fptt.yaml}"
+EXPERIMENT_NAME=$("$PYTHON_BIN" -c 'import re, sys, yaml; print(re.sub(r"[^A-Za-z0-9_.-]+", "_", yaml.safe_load(open(sys.argv[1]))["name"]))' "$CONFIG_PATH")
+RUN_ID="${EXPERIMENT_NAME}_${SLURM_JOB_ID}"
+OUTPUT_DIR_PERSISTENT="$SLURM_SUBMIT_DIR/experiments/$RUN_ID"
+mkdir -p "$OUTPUT_DIR_PERSISTENT"
+export SNN_FPTT_RUN_ID="$RUN_ID"
+export SNN_FPTT_RUN_DIR="$OUTPUT_DIR_PERSISTENT"
+echo "Output will be saved to: $SNN_FPTT_RUN_DIR"
+
+DATA_INPUT_DIR="$SLURM_SUBMIT_DIR/data"
+echo "Data input directory assumed to be: $DATA_INPUT_DIR"
+
+echo "Checking Python, CUDA, and Mamba runtime..."
+"$PYTHON_BIN" -c '
+import sys
+
+import accelerate
+import nibabel
+import PIL
+import torch
+import tqdm
+import yaml
+from mamba_ssm.ops.selective_scan_interface import selective_scan_fn
+
+print(f"Python: {sys.version.split()[0]}")
+print(f"Accelerate: {accelerate.__version__}")
+print(f"Torch: {torch.__version__}")
+print(f"Torch CUDA: {torch.version.cuda}")
+print(f"CUDA available: {torch.cuda.is_available()}")
+print(f"GPU count: {torch.cuda.device_count()}")
+print(f"CXX11 ABI: {torch._C._GLIBCXX_USE_CXX11_ABI}")
+
+if sys.version_info[:2] != (3, 9):
+    raise RuntimeError("The Mamba wheel requires Python 3.9")
+if not torch.__version__.startswith("2.5."):
+    raise RuntimeError("The Mamba wheel requires PyTorch 2.5.x")
+if torch.version.cuda is None or not torch.version.cuda.startswith("12."):
+    raise RuntimeError("The Mamba wheel requires a CUDA 12 PyTorch build")
+if torch._C._GLIBCXX_USE_CXX11_ABI:
+    raise RuntimeError("The Mamba wheel requires CXX11 ABI=False")
+if not torch.cuda.is_available():
+    raise RuntimeError("CUDA is not available on the allocated node")
+'
+
+NUM_PROCESSES="${SLURM_GPUS_ON_NODE:-1}"
+case "$NUM_PROCESSES" in
+    ''|*[!0-9]*|0)
+        echo "Invalid SLURM_GPUS_ON_NODE='$NUM_PROCESSES'; using one process."
+        NUM_PROCESSES=1
+        ;;
+esac
+
+ACCELERATE_ARGS=(
+    --num_machines 1
+    --num_processes "$NUM_PROCESSES"
+    --mixed_precision no
+)
+
+if (( NUM_PROCESSES > 1 )); then
+    ACCELERATE_ARGS+=(--multi_gpu)
+fi
+
+echo "Launching Accelerate with $NUM_PROCESSES process(es)."
+"$ACCELERATE_BIN" launch "${ACCELERATE_ARGS[@]}" \
+    "$SLURM_SUBMIT_DIR/snn_fptt.py" \
+    --config "$CONFIG_PATH"

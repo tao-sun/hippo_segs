@@ -1,0 +1,22 @@
+# Never sent to the servers (rsync patterns; a leading / means project root)
+/.mk/
+/runs/
+/datasets/
+/outputs/
+/checkpoints/
+/logs/
+/wandb/
+.venv/
+venv/
+.git/
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.npy
+*.npz
+*.h5
+

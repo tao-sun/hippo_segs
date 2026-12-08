@@ -20,7 +20,7 @@ def _neuron(name, channels, options, *, shared_soma=False):
     model = neuron_model(options, name)
     plif = options['plif']
     if model == 'plif':
-        return _plif(plif)
+        return _plif(plif, channels=channels)
     neuron_type = make_selective_neuron
     if shared_soma:
         from snn_nnunet.shared_soma import SharedSOMALIF
@@ -29,7 +29,7 @@ def _neuron(name, channels, options, *, shared_soma=False):
                   selective_readout=options['selective_readout'])
     return neuron_type(
         channels, config, init_tau=plif['init_tau'],
-        detach_reset=plif['detach_reset'],
+        detach_reset=plif['detach_reset'], w_per_channel=plif['w_per_channel'],
         surrogate_function=surrogate.ATan(alpha=plif['surrogate_alpha']))
 
 
@@ -50,7 +50,7 @@ class PaperBlock(nn.Module):
             norm['num_groups'], out_channels, eps=norm['eps'], affine=norm['affine']))
         self.spiking = not head and options[
             'encoder_spiking' if name in ENCODER_BLOCK_NAMES else 'decoder_spiking']
-        self.spike_neurons = (_plif(plif, no_spiking=True) if head else
+        self.spike_neurons = (_plif(plif, channels=out_channels, no_spiking=True) if head else
                               _neuron(name, out_channels, options['neurons'], shared_soma=shared_soma)
                               if self.spiking else nn.GELU())
 
@@ -98,7 +98,7 @@ class PaperStageFusion(nn.Module):
         self.conv = nn.Conv2d(2*channels, channels, 1, bias=False)
         norm = PAPER_DEFAULTS['normalization'] if normalization is None else normalization
         self.norm = nn.GroupNorm(norm['num_groups'], channels, eps=norm['eps'], affine=norm['affine'])
-        self.neuron = _plif(plif)
+        self.neuron = _plif(plif, channels=channels)
         # Retain the existing symmetric convolution initialization. GroupNorm
         # now rescales its currents, so initial fusion is no longer an exact OR.
         # Convolution, affine normalization and PLIF parameters remain learned.

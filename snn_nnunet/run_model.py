@@ -46,6 +46,10 @@ def _resolve_dataset_paths(config: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Define data_partition and run_dir under dataset_paths when using dataset selection")
 
     config.update(selected)
+    if '{convlstm_suffix}' in config['run_dir']:
+        options = config['snn']['spiking_unet'].get('convlstm', {})
+        suffix = '_convlstm' if options.get('enabled', False) else ''
+        config['run_dir'] = config['run_dir'].replace('{convlstm_suffix}', suffix)
     return config
 
 
@@ -110,8 +114,9 @@ def _validate_experiment(config: dict[str, Any]) -> dict[str, Any]:
         snn = config.get("snn")
         if not isinstance(snn, dict):
             raise ValueError("snn settings must be a YAML mapping")
-        if snn.get('variant') != 'arch2' and 'arch2' in snn:
-            raise ValueError('snn.arch2 requires snn.variant: arch2')
+        for variant in ('arch2', 'spiking_unet'):
+            if variant in snn and variant != snn.get('variant'):
+                raise ValueError(f'snn.{variant} requires snn.variant: {variant}')
         if snn.get("variant") == "paper_unet" and config.keys() - {"family", "dataset_id", "fold", "gpus", "run_dir", "snn", "data_partition"}:
             raise ValueError("paper_unet: unknown top-level experiment options")
         if snn.get("variant") != "paper_unet" and "paper_unet" in snn:
@@ -119,15 +124,15 @@ def _validate_experiment(config: dict[str, Any]) -> dict[str, Any]:
         if snn.get('bidirectional', False) and snn.get('variant') != 'paper_unet':
             raise ValueError('bidirectional requires snn.variant: paper_unet')
         from snn_nnunet.config_layout import normalize_snn_layout
-        snn = config["snn"] = (dict(snn) if snn.get("variant") in {"paper_unet", "arch2"}
+        snn = config["snn"] = (dict(snn) if snn.get("variant") in {"paper_unet", "arch2", "spiking_unet"}
                                 else normalize_snn_layout(snn))
         from snn_nnunet.reproducibility import validate_policy
         snn.setdefault('seed', 42)
         snn.setdefault('deterministic', True)
         snn.setdefault('augmentation_workers', 8)
         validate_policy(snn['seed'], snn['deterministic'], snn['augmentation_workers'])
-        if snn.get("variant") not in {"orig", "shallow", "medium", "deep", "paper_unet", "arch2"}:
-            raise ValueError("snn.variant must be orig, shallow, medium, deep, paper_unet, or arch2")
+        if snn.get("variant") not in {"orig", "shallow", "medium", "deep", "paper_unet", "arch2", "spiking_unet"}:
+            raise ValueError("snn.variant must be orig, shallow, medium, deep, paper_unet, arch2, or spiking_unet")
         _integer(snn, "temporal_axis", 0, 2)
         _integer(snn, "k", 1, 4096)
         snn.setdefault("lr", 0.01)
@@ -166,30 +171,33 @@ def _validate_experiment(config: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("snn.validation_patch_size must contain three positive integers")
         if type(snn.get("use_fptt")) is not bool:
             raise ValueError("snn.use_fptt must be true or false")
-        if snn['variant'] == 'arch2':
-            from snn_nnunet.arch2_config import arch2_options
+        if snn['variant'] in {'arch2', 'spiking_unet'}:
+            variant = snn['variant']
             from snn_nnunet.network_adapter import SNNConfig
             from snn_nnunet.prepare_plans import DEFAULT_SNN_CONFIG
-            allowed = {'variant', 'arch2', 'temporal_axis', 'k', 'use_fptt', 'epochs', 'lr',
+            allowed = {'variant', variant, 'temporal_axis', 'k', 'use_fptt', 'epochs', 'lr',
                        'overfit_num_volumes', 'skip_final_validation', 'train_batches_per_epoch',
                        'val_batches_per_epoch', 'batch_size', 'training_patch_size',
                        'validation_every', 'validation_patch_size', 'seed', 'deterministic',
                        'augmentation_workers', 'fptt_alpha', 'fptt_beta', 'fptt_rho', 'fptt_lambda'}
             if snn.keys() - allowed:
-                raise ValueError(f'arch2: incompatible/unknown snn options {sorted(snn.keys() - allowed)}')
+                raise ValueError(f'{variant}: incompatible/unknown snn options {sorted(snn.keys() - allowed)}')
             if config.keys() - {'family', 'dataset_id', 'fold', 'gpus', 'run_dir', 'snn', 'data_partition'}:
-                raise ValueError('arch2: unknown top-level experiment options')
+                raise ValueError(f'{variant}: unknown top-level experiment options')
             effective = deepcopy(DEFAULT_SNN_CONFIG)
             for key in ('fptt_alpha', 'fptt_beta', 'fptt_rho', 'fptt_lambda'):
                 snn.setdefault(key, effective[key])
                 effective[key] = snn[key]
-            effective.update(model_name='arch2', model_kwargs=arch2_options(snn.get('arch2', {})),
+            effective.update(model_name=variant, model_kwargs=snn.get(variant, {}),
                              temporal_axis=snn['temporal_axis'], k=snn['k'], use_fptt=snn['use_fptt'],
                              num_epochs=snn['epochs'], initial_lr=snn['lr'])
+            if variant == 'spiking_unet':
+                from snn_nnunet.spiking_unet import spiking_unet_options
+                effective['model_kwargs'] = spiking_unet_options(effective['model_kwargs'])
             effective.update({key: snn[key] for key in (
                 'overfit_num_volumes', 'train_batches_per_epoch', 'val_batches_per_epoch',
                 'validation_every', 'validation_patch_size', 'seed', 'deterministic', 'augmentation_workers')})
-            snn['arch2'] = dict(SNNConfig.from_plans({'snn_config': effective}).model_kwargs)
+            snn[variant] = dict(SNNConfig.from_plans({'snn_config': effective}).model_kwargs)
             return config
         if snn["variant"] == "paper_unet":
             from snn_nnunet.paper_config import paper_options
@@ -418,7 +426,7 @@ def run(config_path: Path) -> None:
         from snn_nnunet import cli
 
         snn = config["snn"]
-        if snn["variant"] in {"paper_unet", "arch2"}:
+        if snn["variant"] in {"paper_unet", "arch2", "spiking_unet"}:
             cli.main(_dedicated_training_args(config))
             return
         architecture_args = (["--skip-final-validation"] if snn["skip_final_validation"] else [])

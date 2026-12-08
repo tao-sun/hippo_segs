@@ -14,7 +14,7 @@ def normalize_recurrent_model(value):
 
 RECURRENT_DEFAULTS = {
     'model': 'selective_multitimescale_lif', 'compartments': 3,
-    'cascade_stages': 3, 'gamma_exponent': .15, 'trainable_alpha': False,
+    'cascade_stages': 3, 'gamma_exponent': .15, 'alpha_init': None, 'trainable_alpha': False,
     'alpha_per_channel': False,
     'lambda_init': [.50, .80, .95],
     'temporal_weight_decay': True,
@@ -119,6 +119,9 @@ def recurrent_options(value):
     if type(result['cascade_stages']) is not int or result['cascade_stages'] < 1:
         raise ValueError('cascade_stages must be a positive integer')
     number(result, 'gamma_exponent', 0, float('inf'))
+    if result['alpha_init'] is not None:
+        number(result, 'alpha_init', 0, 1)
+        initial_bounded_logit(result['alpha_init'], 'alpha_init')
     for key in ('trainable_alpha', 'alpha_per_channel'):
         if type(result[key]) is not bool:
             raise ValueError(f'{key} must be boolean')

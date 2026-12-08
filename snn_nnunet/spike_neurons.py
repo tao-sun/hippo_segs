@@ -391,10 +391,14 @@ class BaseNode(torch.nn.Module):
 class PLIFNode(BaseNode):
     def __init__(self, init_tau=2.0, v_threshold=1.0, v_reset=0.0, 
                  detach_reset=True, surrogate_function=surrogate.ATan(), 
-                 monitor_state=False, no_spiking=False):
+                 monitor_state=False, no_spiking=False, *, w_per_channel=False,
+                 channels=None, channel_dim=1):
         super().__init__(v_threshold, v_reset, surrogate_function, detach_reset, monitor_state)
         init_w = - math.log(init_tau - 1)
-        self.w = torch.nn.Parameter(torch.tensor(init_w, dtype=torch.float))
+        if w_per_channel and (type(channels) is not int or channels <= 0):
+            raise ValueError('Channelwise PLIF requires a positive channel count')
+        self.channel_dim = channel_dim
+        self.w = torch.nn.Parameter(torch.full((channels,) if w_per_channel else (), init_w, dtype=torch.float))
         self.no_spiking = no_spiking
 
         self.neuro_states_init = False
@@ -415,12 +419,15 @@ class PLIFNode(BaseNode):
             else:
                 self.neuro_states_init = False  # set to indicate init is needed for the next batch
         
-        if self.v_reset is None:
-            # self.v += dv - self.v * self.w.sigmoid()
-            self.v = self.v + (dv - self.v) * self.w.sigmoid()
-        else:
-            # self.v += dv - (self.v - self.v_reset) * self.w.sigmoid()
-            self.v = self.v + (dv - (self.v - self.v_reset)) * self.w.sigmoid()
+        inverse_tau = self.w.sigmoid()
+        if self.w.ndim:
+            if dv.size(self.channel_dim) != self.w.numel():
+                raise ValueError(f'PLIF expected {self.w.numel()} channels on axis {self.channel_dim}')
+            shape = [1] * dv.ndim
+            shape[self.channel_dim] = self.w.numel()
+            inverse_tau = inverse_tau.view(shape)
+        voltage = self.v if self.v_reset is None else self.v - self.v_reset
+        self.v = self.v + (dv - voltage) * inverse_tau
         
         if self.no_spiking:
             return self.v
@@ -440,7 +447,7 @@ class PLIFNode(BaseNode):
         self.s = Variable(torch.zeros(*dv.shape).type_as(dv))
 
     def tau(self):
-        return 1 / self.w.data.sigmoid().item()
+        return self.w.detach().sigmoid().reciprocal().tolist()
 
     def extra_repr(self):
         return f'v_threshold={self.v_threshold}, v_reset={self.v_reset}, tau={self.tau()}'
@@ -450,9 +457,10 @@ SPIKING_NODE_TYPES = (PLIFNode,)
 
 
 def make_spiking_node(neuron_model="plif", *, channels=None, channel_dim=1,
-                      init_tau=2.0, surrogate_function=None, detach_reset=True):
+                      init_tau=2.0, surrogate_function=None, detach_reset=True, w_per_channel=False):
     """Construct the supported base spiking neuron."""
     if neuron_model != "plif":
         raise ValueError("neuron_model must be 'plif'")
     function = surrogate_function if surrogate_function is not None else surrogate.ATan()
-    return PLIFNode(init_tau=init_tau, surrogate_function=function, detach_reset=detach_reset)
+    return PLIFNode(init_tau=init_tau, surrogate_function=function, detach_reset=detach_reset,
+                    w_per_channel=w_per_channel, channels=channels, channel_dim=channel_dim)
